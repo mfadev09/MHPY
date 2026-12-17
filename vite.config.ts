@@ -2,25 +2,13 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {fileURLToPath} from 'url';
 import {defineConfig} from 'vite';
 
-const rootDir = path.dirname(fileURLToPath(import.meta.url));
-
 export default defineConfig(() => {
-  const [owner, repoName] = (
-    process.env.GITHUB_REPOSITORY ?? 'mfadev09/Monitor-Hidrico-Paraguay'
-  ).split('/');
-  const isUserPagesRepo =
-    Boolean(owner && repoName) &&
-    repoName.toLowerCase() === `${owner.toLowerCase()}.github.io`;
-  const isGitHubPagesBuild =
-    process.env.GITHUB_ACTIONS === 'true' && process.env.RENDER !== 'true';
+  const repoName = process.env.GITHUB_REPOSITORY?.split('/')[1];
   const base =
     process.env.VITE_BASE_PATH ||
-    (isGitHubPagesBuild && repoName && !isUserPagesRepo
-      ? `/${repoName}/`
-      : '/');
+    (process.env.GITHUB_ACTIONS && repoName ? `/${repoName}/` : '/');
 
   return {
     base,
@@ -37,19 +25,11 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(rootDir, 'dist');
-          const srcAssets = path.resolve(rootDir, 'src/assets');
+          const distDir = path.resolve(__dirname, 'dist');
+          const srcAssets = path.resolve(__dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
-          }
-          if (isGitHubPagesBuild && fs.existsSync(distDir)) {
-            const indexHtml = path.join(distDir, 'index.html');
-            const notFoundHtml = path.join(distDir, '404.html');
-            if (fs.existsSync(indexHtml)) {
-              fs.copyFileSync(indexHtml, notFoundHtml);
-            }
-            fs.writeFileSync(path.join(distDir, '.nojekyll'), '');
           }
         },
       },
@@ -62,7 +42,7 @@ export default defineConfig(() => {
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {
-        '@': rootDir,
+        '@': path.resolve(__dirname, '.'),
       },
     },
     server: {
