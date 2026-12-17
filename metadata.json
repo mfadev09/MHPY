@@ -1,0 +1,6 @@
+{
+  "name": "Asunción SRTM · Análisis Altitudinal",
+  "description": "Generador de código JavaScript para Google Earth Engine y explorador topográfico SRTM (radio de 6.7 km) para Asunción, Paraguay.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

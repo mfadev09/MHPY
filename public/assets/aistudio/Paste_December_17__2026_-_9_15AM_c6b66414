@@ -1,0 +1,2160 @@
+// ============================================================
+// GEOlab | INUNDACIONES HISTORICAS DE ASUNCION
+// Agencia Espacial del Paraguay
+// Desarrollado por Ing. Thanya Idoyaga
+//
+// Eventos: 01/06/1983, 01/06/1992 y 30/12/2015
+// Landsat Collection 2 Level 2
+//
+// VERSION LIGERA - UN SOLO MAPA
+//
+// Exportaciones:
+// - Superficie inundada SHP
+// - Superficie inundada GeoJSON
+// - Superficie inundada GeoTIFF
+// - Imagen satelital RGB GeoTIFF
+// - Imagen falso color GeoTIFF
+// - Metadatos CSV
+// ============================================================
+
+
+// ============================================================
+// 1. CONFIGURACION GENERAL
+// ============================================================
+
+var SCALE = 30;
+var CRS = 'EPSG:32721';
+
+var DRIVE = 'GEOlab_Inundaciones_Historicas';
+
+var REF_PCT = 80;
+var REF_MIN = 3;
+
+var ZONA = 'Asuncion - Capital';
+var LIMITE_FUENTE = 'FAO GAUL 2025';
+
+var capital = ee.FeatureCollection(
+  'FAO/GAUL/2025/level1'
+)
+.filter(ee.Filter.eq('ISO3_CODE', 'PRY'))
+.filterBounds(
+  ee.Geometry.Point([-57.575, -25.296])
+);
+
+var aoi = capital.geometry();
+
+// OPCIONAL: utilizar geometria propia.
+// aoi = geometry;
+// ZONA = 'Area personalizada';
+// LIMITE_FUENTE = 'Usuario';
+
+// Contexto satelital de 3 km alrededor de Capital.
+var contexto = aoi.buffer(3000, 30);
+
+Map.setCenter(-57.62, -25.29, 12);
+Map.setOptions('ROADMAP');
+Map.layers().reset([]);
+
+var SAT = {
+  LT04: 'Landsat 4',
+  LT05: 'Landsat 5',
+  LE07: 'Landsat 7',
+  LC08: 'Landsat 8'
+};
+
+var SENSOR = {
+  LT04: 'TM',
+  LT05: 'TM',
+  LE07: 'ETM+',
+  LC08: 'OLI'
+};
+
+var eventos = [
+  {
+    anio: '1983',
+    fecha: '1983-06-01',
+    titulo: '01 de junio de 1983',
+    sensores: ['LT04', 'LT05'],
+    inicio: 1978,
+    fin: 1982
+  },
+  {
+    anio: '1992',
+    fecha: '1992-06-01',
+    titulo: '01 de junio de 1992',
+    sensores: ['LT05', 'LT04'],
+    inicio: 1987,
+    fin: 1991
+  },
+  {
+    anio: '2015',
+    fecha: '2015-12-30',
+    titulo: '30 de diciembre de 2015',
+    sensores: ['LC08', 'LE07'],
+    inicio: 2010,
+    fin: 2014
+  }
+];
+
+
+// ============================================================
+// 2. VISUALIZACION
+// ============================================================
+
+// Falso color para agua:
+// Landsat 4, 5 y 7: 5-4-2
+// Landsat 8: 6-5-3
+
+var VIS_FALSO = {
+  bands: ['swir1', 'nir', 'green'],
+  min: [0, 0, 0],
+  max: [0.30, 0.40, 0.18],
+  gamma: 1.15
+};
+
+// RGB natural.
+
+var VIS_RGB = {
+  bands: ['red', 'green', 'blue'],
+  min: 0.02,
+  max: 0.30,
+  gamma: 1.2
+};
+
+var VIS_INUND = {
+  palette: ['00FFFF']
+};
+
+var VIS_PERM = {
+  palette: ['1764AD']
+};
+
+var VIS_MNDWI = {
+  min: -0.5,
+  max: 0.7,
+  palette: [
+    '8B4513',
+    'FFFFFF',
+    '00BFFF',
+    '003399'
+  ]
+};
+
+
+// ============================================================
+// 3. IMAGENES VACIAS
+// ============================================================
+
+// Imagen vacia de una banda.
+
+var vacia = ee.Image.constant(0)
+  .selfMask();
+
+// Imagen vacia multibanda.
+// Evita errores de visualizacion RGB y falso color.
+
+var vaciaRGB = ee.Image.constant([
+  0, 0, 0, 0, 0, 0
+])
+.rename([
+  'blue',
+  'green',
+  'red',
+  'nir',
+  'swir1',
+  'swir2'
+])
+.selfMask();
+
+
+// ============================================================
+// 4. PANEL PRINCIPAL
+// ============================================================
+
+var panel = ui.Panel({
+  style: {
+    width: '340px',
+    padding: '10px'
+  }
+});
+
+ui.root.insert(0, panel);
+
+function texto(t) {
+  return ui.Label(t, {
+    fontSize: '11px',
+    color: '#475569',
+    margin: '4px 0'
+  });
+}
+
+function titulo(t) {
+  return ui.Label(t, {
+    fontSize: '15px',
+    fontWeight: 'bold',
+    color: '#16465B'
+  });
+}
+
+function separador() {
+  panel.add(ui.Label('', {
+    height: '1px',
+    stretch: 'horizontal',
+    backgroundColor: '#CBD5E1',
+    margin: '8px 0'
+  }));
+}
+
+panel.add(ui.Label('GEOlab', {
+  fontSize: '26px',
+  fontWeight: 'bold',
+  color: '#16465B'
+}));
+
+panel.add(titulo('Inundaciones historicas'));
+panel.add(texto('Agencia Espacial del Paraguay'));
+panel.add(texto(ZONA + ' | 1983, 1992 y 2015'));
+
+separador();
+
+
+// ============================================================
+// 5. ESTADOS INDEPENDIENTES
+// ============================================================
+
+var estados = eventos.map(function(ev) {
+
+  return {
+    ev: ev,
+    escenas: {},
+    seleccion: null,
+    resultado: null,
+    token: 0,
+    consulta: 0,
+    layers: {}
+  };
+
+});
+
+
+// ============================================================
+// 6. CAPAS SATELITALES
+// ============================================================
+
+estados.forEach(function(s) {
+
+  s.layers.falso = Map.addLayer(
+    vaciaRGB,
+    VIS_FALSO,
+    s.ev.anio + ' | Falso color agua',
+    s.ev.anio === '1983'
+  );
+
+  s.layers.rgb = Map.addLayer(
+    vaciaRGB,
+    VIS_RGB,
+    s.ev.anio + ' | RGB natural',
+    false
+  );
+
+});
+
+
+// ============================================================
+// 7. CAPAS DE ANALISIS
+// ============================================================
+
+estados.forEach(function(s) {
+
+  s.layers.mndwi = Map.addLayer(
+    vacia,
+    VIS_MNDWI,
+    s.ev.anio + ' | MNDWI',
+    false
+  );
+
+  s.layers.perm = Map.addLayer(
+    vacia,
+    VIS_PERM,
+    s.ev.anio + ' | Agua permanente',
+    false,
+    0.75
+  );
+
+  s.layers.inund = Map.addLayer(
+    vacia,
+    VIS_INUND,
+    s.ev.anio + ' | Superficie inundada',
+    false,
+    0.75
+  );
+
+});
+
+var borde = ee.Image().byte().paint(
+  ee.FeatureCollection([ee.Feature(aoi)]),
+  1,
+  2
+);
+
+Map.addLayer(
+  borde,
+  {palette: ['FF4444']},
+  'Limite de Capital',
+  true
+);
+
+
+// ============================================================
+// 8. ALTERNAR IMAGENES
+// ============================================================
+
+var anioVisible = '1983';
+
+function verAnio(anio) {
+
+  anioVisible = anio;
+
+  estados.forEach(function(s) {
+
+    var visible = s.ev.anio === anio;
+
+    s.layers.falso.setShown(visible);
+    s.layers.rgb.setShown(false);
+    s.layers.mndwi.setShown(false);
+    s.layers.perm.setShown(false);
+    s.layers.inund.setShown(false);
+
+  });
+
+}
+
+panel.add(titulo('Visualizacion rapida'));
+
+panel.add(ui.Panel([
+
+  ui.Button({
+    label: 'Ver 1983',
+    onClick: function() {
+      verAnio('1983');
+    }
+  }),
+
+  ui.Button({
+    label: 'Ver 1992',
+    onClick: function() {
+      verAnio('1992');
+    }
+  }),
+
+  ui.Button({
+    label: 'Ver 2015',
+    onClick: function() {
+      verAnio('2015');
+    }
+  })
+
+], ui.Panel.Layout.flow('horizontal')));
+
+panel.add(texto(
+  'Activar o desactivar RGB, falso color, ' +
+  'inundacion y agua permanente desde Layers.'
+));
+
+
+// ============================================================
+// 9. PREPROCESAMIENTO LANDSAT
+// ============================================================
+
+function preparar(img, sensor) {
+
+  var bandas = sensor === 'LC08'
+
+    ? [
+      'SR_B2', 'SR_B3', 'SR_B4',
+      'SR_B5', 'SR_B6', 'SR_B7'
+    ]
+
+    : [
+      'SR_B1', 'SR_B2', 'SR_B3',
+      'SR_B4', 'SR_B5', 'SR_B7'
+    ];
+
+  var sr = img.select(
+    bandas,
+    [
+      'blue',
+      'green',
+      'red',
+      'nir',
+      'swir1',
+      'swir2'
+    ]
+  )
+  .multiply(0.0000275)
+  .add(-0.2);
+
+  // Mascara para visualizacion:
+  // solamente excluye pixeles de relleno.
+
+  var original = sr.updateMask(
+    img.select('QA_PIXEL')
+      .bitwiseAnd(1)
+      .eq(0)
+  );
+
+  // Mascara para analisis:
+  // relleno, nubes, cirros, sombras,
+  // nieve y saturacion.
+
+  var qa = img.select('QA_PIXEL')
+    .bitwiseAnd(63)
+    .eq(0)
+    .and(
+      img.select('QA_RADSAT').eq(0)
+    );
+
+  return {
+    original: original,
+    limpia: sr.updateMask(qa)
+  };
+
+}
+
+
+// ============================================================
+// 10. REINICIAR RESULTADOS
+// ============================================================
+
+function invalidar(s) {
+
+  s.token++;
+  s.resultado = null;
+
+  s.area.setValue('-- ha');
+  s.detalle.setValue('');
+  s.salida.setValue('');
+
+  s.shp.setDisabled(true);
+  s.geo.setDisabled(true);
+  s.tif.setDisabled(true);
+
+  s.csv.setDisabled(!s.seleccion);
+
+  s.boton.setDisabled(!s.seleccion);
+
+  ['mndwi', 'perm', 'inund'].forEach(
+    function(k) {
+
+      s.layers[k].setShown(false);
+      s.layers[k].setEeObject(vacia);
+
+    }
+  );
+
+}
+
+function habilitarImagenes(s, habilitar) {
+
+  s.rgbExport.setDisabled(!habilitar);
+  s.falsoExport.setDisabled(!habilitar);
+  s.csv.setDisabled(!habilitar);
+
+}
+
+
+// ============================================================
+// 11. BUSCAR IMAGENES DISPONIBLES
+// ============================================================
+
+function buscar(s) {
+
+  var consulta = ++s.consulta;
+
+  s.escenas = {};
+  s.seleccion = null;
+
+  invalidar(s);
+  habilitarImagenes(s, false);
+
+  s.layers.falso.setEeObject(vaciaRGB);
+  s.layers.rgb.setEeObject(vaciaRGB);
+
+  s.selector.setDisabled(true);
+  s.selector.items().reset([]);
+
+  s.estado.setValue('Buscando imagenes...');
+
+  var dias = Number(s.dias.getValue());
+  var fecha = ee.Date(s.ev.fecha);
+
+  var coleccion = ee.ImageCollection([]);
+
+  s.ev.sensores.forEach(function(sensor) {
+
+    var ruta =
+      'LANDSAT/' + sensor + '/C02/T1_L2';
+
+    var parte = ee.ImageCollection(ruta)
+
+      .filterBounds(aoi)
+
+      .filterDate(
+        fecha.advance(-dias, 'day'),
+        fecha.advance(dias + 1, 'day')
+      )
+
+      .map(function(img) {
+
+        var f = img.date()
+          .format('yyyy-MM-dd');
+
+        var d = ee.Date(f)
+          .difference(fecha, 'day');
+
+        return img.set({
+
+          distancia: d.abs(),
+
+          datos: ee.Dictionary({
+
+            id: ee.String(ruta + '/')
+              .cat(
+                ee.String(img.get('system:index'))
+              ),
+
+            fecha: f,
+            sensor: sensor,
+            diferencia: d,
+            nubes: img.get('CLOUD_COVER'),
+            path: img.get('WRS_PATH'),
+            row: img.get('WRS_ROW')
+
+          })
+
+        });
+
+      });
+
+    coleccion = coleccion.merge(parte);
+
+  });
+
+  // Consultar solo metadatos.
+  // No procesar todas las imagenes.
+
+  coleccion
+    .sort('distancia')
+    .aggregate_array('datos')
+
+    .evaluate(function(lista, error) {
+
+      if (consulta !== s.consulta) return;
+
+      if (error || !lista || !lista.length) {
+
+        s.estado.setValue(
+          error
+            ? 'Error: ' + error
+            : 'Sin imagenes. Ampliar busqueda.'
+        );
+
+        return;
+
+      }
+
+      var opciones = lista.map(function(d) {
+
+        s.escenas[d.id] = d;
+
+        var nubes =
+          d.nubes === null ||
+          d.nubes === undefined ||
+          d.nubes < 0
+
+            ? 'N/D'
+
+            : Number(d.nubes).toFixed(1) + '%';
+
+        return {
+
+          value: d.id,
+
+          label:
+            d.fecha + ' | ' +
+            SAT[d.sensor] + ' | ' +
+            (d.diferencia > 0 ? '+' : '') +
+            d.diferencia + ' d | Nubes: ' +
+            nubes
+
+        };
+
+      });
+
+      s.selector.items().reset(opciones);
+
+      s.selector.setValue(
+        opciones[0].value,
+        false
+      );
+
+      s.selector.setDisabled(false);
+
+      cargarImagen(s, false);
+
+      print(
+        'Imagenes disponibles ' + s.ev.anio,
+        lista
+      );
+
+    });
+
+}
+
+
+// ============================================================
+// 12. CARGAR IMAGEN SELECCIONADA
+// ============================================================
+
+function cargarImagen(s, mostrar) {
+
+  var id = s.selector.getValue();
+
+  var d = s.escenas[id];
+
+  if (!d) return;
+
+  invalidar(s);
+
+  var img = ee.Image(id);
+
+  var p = preparar(img, d.sensor);
+
+  s.seleccion = {
+    img: img,
+    p: p,
+    d: d
+  };
+
+  var imagen = p.original.clip(contexto);
+
+  s.layers.falso.setEeObject(imagen);
+
+  s.layers.falso.setName(
+    s.ev.anio + ' | Falso color | ' + d.fecha
+  );
+
+  s.layers.rgb.setEeObject(imagen);
+
+  s.layers.rgb.setName(
+    s.ev.anio + ' | RGB | ' + d.fecha
+  );
+
+  if (mostrar) {
+
+    verAnio(s.ev.anio);
+
+  } else {
+
+    s.layers.falso.setShown(
+      s.ev.anio === anioVisible
+    );
+
+    s.layers.rgb.setShown(false);
+
+  }
+
+  s.boton.setDisabled(false);
+
+  // Las imagenes satelitales pueden exportarse
+  // sin calcular superficie inundada.
+
+  habilitarImagenes(s, true);
+
+  s.estado.setValue(
+
+    'Imagen: ' + d.fecha +
+
+    '\n' + SAT[d.sensor] +
+    ' | ' + SENSOR[d.sensor] +
+
+    '\nDiferencia: ' + d.diferencia +
+    ' dias' +
+
+    '\nEscenas disponibles: ' +
+    Object.keys(s.escenas).length
+
+  );
+
+}
+
+
+// ============================================================
+// 13. REFERENCIA HISTORICA DE AGUA PERMANENTE
+// ============================================================
+
+var referencias = {};
+
+function periodoReferencia(s) {
+
+  var anioImagen = Number(
+    s.seleccion.d.fecha.slice(0, 4)
+  );
+
+  var fin = Math.min(
+    s.ev.fin,
+    anioImagen - 1
+  );
+
+  return {
+    inicio: fin - 4,
+    fin: fin
+  };
+
+}
+
+function referenciaAgua(periodo) {
+
+  var clave =
+    periodo.inicio + '-' + periodo.fin;
+
+  if (referencias[clave]) {
+    return referencias[clave];
+  }
+
+  var jrc = ee.ImageCollection(
+    'JRC/GSW1_4/YearlyHistory'
+  )
+
+  .filter(
+    ee.Filter.calendarRange(
+      periodo.inicio,
+      periodo.fin,
+      'year'
+    )
+  )
+
+  .select('waterClass');
+
+  // Clases JRC:
+  // 0 = Sin datos
+  // 1 = No agua
+  // 2 = Agua estacional
+  // 3 = Agua permanente
+
+  var validos = jrc.map(function(i) {
+
+    return i.unmask(0, false)
+      .gt(0)
+      .rename('n');
+
+  }).sum();
+
+  var permanentes = jrc.map(function(i) {
+
+    return i.unmask(0, false)
+      .eq(3)
+      .rename('n');
+
+  }).sum();
+
+  var referencia = {
+
+    conocido: validos.gte(REF_MIN),
+
+    permanente: permanentes
+      .divide(validos.max(1))
+      .gte(REF_PCT / 100)
+
+  };
+
+  referencias[clave] = referencia;
+
+  return referencia;
+
+}
+
+
+// ============================================================
+// 14. CALCULAR SUPERFICIE INUNDADA
+// ============================================================
+
+function analizar(s) {
+
+  if (!s.seleccion) return;
+
+  invalidar(s);
+
+  var token = s.token;
+
+  s.boton.setDisabled(true);
+  s.area.setValue('Calculando...');
+
+  var img = s.seleccion.img;
+  var d = s.seleccion.d;
+  var sr = s.seleccion.p.limpia;
+
+  var u = s.umbral.getValue();
+
+  var periodo = periodoReferencia(s);
+
+  // MNDWI = (GREEN - SWIR1) / (GREEN + SWIR1)
+
+  var g = sr.select('green');
+  var w = sr.select('swir1');
+
+  var den = g.add(w);
+
+  var mndwi = g.subtract(w)
+    .divide(den)
+    .updateMask(den.gt(0.01))
+    .rename('MNDWI');
+
+  var agua = mndwi.gt(u)
+    .rename('agua');
+
+  var ref = referenciaAgua(periodo);
+
+  // Agua permanente detectada.
+
+  var permanente = agua
+
+    .and(ref.permanente)
+
+    .updateMask(ref.conocido)
+
+    .rename('permanente');
+
+  // Agua detectada fuera de la referencia
+  // historica permanente.
+
+  var inundacion = agua
+
+    .and(ref.permanente.not())
+
+    .updateMask(ref.conocido)
+
+    .rename('inundacion');
+
+  var sinRef = agua
+
+    .and(ref.conocido.not())
+
+    .rename('sinref');
+
+
+  // ========================================================
+  // ACTUALIZAR CAPAS
+  // ========================================================
+
+  s.layers.mndwi.setEeObject(
+    mndwi.clip(aoi)
+  );
+
+  s.layers.perm.setEeObject(
+    permanente.selfMask().clip(aoi)
+  );
+
+  s.layers.inund.setEeObject(
+    inundacion.selfMask().clip(aoi)
+  );
+
+  s.layers.mndwi.setName(
+    s.ev.anio + ' | MNDWI | ' + d.fecha
+  );
+
+  s.layers.perm.setName(
+    s.ev.anio + ' | Agua permanente | ' + d.fecha
+  );
+
+  s.layers.inund.setName(
+    s.ev.anio + ' | Superficie inundada | ' + d.fecha
+  );
+
+  verAnio(s.ev.anio);
+
+  s.layers.inund.setShown(true);
+
+
+  // ========================================================
+  // CALCULAR SUPERFICIES
+  // ========================================================
+
+  var pixelHa = ee.Image.pixelArea()
+    .divide(10000);
+
+  function area(mask, nombre) {
+
+    return pixelHa.multiply(
+      mask.unmask(0, false)
+    ).rename(nombre);
+
+  }
+
+  var areas = ee.Image.cat([
+
+    pixelHa.rename('total'),
+
+    area(agua.mask(), 'valida'),
+
+    area(inundacion.mask(), 'comparable'),
+
+    area(agua, 'agua'),
+
+    area(permanente, 'permanente'),
+
+    area(inundacion, 'inundacion'),
+
+    area(sinRef, 'sinref')
+
+  ]);
+
+  areas.reduceRegion({
+
+    reducer: ee.Reducer.sum().unweighted(),
+
+    geometry: aoi,
+
+    crs: CRS,
+
+    scale: SCALE,
+
+    maxPixels: 1e8,
+
+    tileScale: 2,
+
+    bestEffort: false
+
+  })
+
+  .evaluate(function(r, error) {
+
+    if (token !== s.token) return;
+
+    s.boton.setDisabled(false);
+
+    if (error || !r) {
+
+      s.area.setValue('Error de calculo');
+
+      s.detalle.setValue(
+        String(error || 'Sin resultados')
+      );
+
+      return;
+
+    }
+
+    var total = Number(r.total || 0);
+    var val = Number(r.valida || 0);
+    var comp = Number(r.comparable || 0);
+    var ha = Number(r.inundacion || 0);
+
+    var cv = total > 0
+      ? val / total * 100
+      : 0;
+
+    var cc = total > 0
+      ? comp / total * 100
+      : 0;
+
+    s.resultado = {
+
+      img: img,
+      d: d,
+      umbral: u,
+      mascara: inundacion,
+      areas: r,
+      ha: ha,
+      cv: cv,
+      cc: cc,
+      valida: val,
+      comparable: comp,
+      refInicio: periodo.inicio,
+      refFin: periodo.fin
+
+    };
+
+    s.area.setValue(
+
+      comp > 0
+
+        ? ha.toFixed(2) + ' ha'
+
+        : 'No estimable'
+
+    );
+
+    s.detalle.setValue(
+
+      'Superficie inundada: ' +
+
+      (comp > 0
+        ? (ha / 100).toFixed(2) + ' km2'
+        : 'N/D') +
+
+      '\nAgua total: ' +
+
+      (val > 0
+        ? Number(r.agua || 0).toFixed(2) + ' ha'
+        : 'N/D') +
+
+      '\nAgua permanente: ' +
+
+      (comp > 0
+        ? Number(r.permanente || 0).toFixed(2) + ' ha'
+        : 'N/D') +
+
+      '\nAgua sin referencia: ' +
+
+      (val > 0
+        ? Number(r.sinref || 0).toFixed(2) + ' ha'
+        : 'N/D') +
+
+      '\nCobertura valida: ' +
+      cv.toFixed(1) + '%' +
+
+      '\nCobertura comparable: ' +
+      cc.toFixed(1) + '%' +
+
+      '\nReferencia JRC: ' +
+      periodo.inicio + '-' + periodo.fin +
+
+      (cc < 85
+        ? '\nATENCION: cobertura limitada.'
+        : '')
+
+    );
+
+    s.shp.setDisabled(
+      !(ha > 0 && comp > 0)
+    );
+
+    s.geo.setDisabled(
+      !(ha > 0 && comp > 0)
+    );
+
+    s.tif.setDisabled(comp <= 0);
+
+    s.csv.setDisabled(false);
+
+    s.salida.setValue(
+      'Resultados disponibles para exportar.'
+    );
+
+    print(
+      'Resultados ' + s.ev.anio,
+      r
+    );
+
+  });
+
+}
+
+
+// ============================================================
+// 15. METADATOS
+// ============================================================
+
+function metadatos(s, producto) {
+
+  var seleccion = s.seleccion;
+  var d = seleccion.d;
+  var img = seleccion.img;
+  var e = s.resultado;
+
+  var periodo = periodoReferencia(s);
+
+  var md = {
+
+    producto: producto,
+
+    fecha_obj: s.ev.fecha,
+
+    fecha_img: d.fecha,
+
+    hora_utc: img.date()
+      .format('HH:mm:ss', 'UTC'),
+
+    dif_dias: d.diferencia,
+
+    satelite: SAT[d.sensor],
+
+    sensor: SENSOR[d.sensor],
+
+    escena_id: img.get('LANDSAT_PRODUCT_ID'),
+
+    gee_id: d.id,
+
+    path: d.path,
+
+    row: d.row,
+
+    nubes_pct:
+      d.nubes === null ||
+      d.nubes === undefined
+        ? -9999
+        : d.nubes,
+
+    nivel: 'Collection 2 Level 2 Tier 1',
+
+    res_m: SCALE,
+
+    crs: CRS,
+
+    falso_rgb:
+      d.sensor === 'LC08'
+        ? '6-5-3'
+        : '5-4-2',
+
+    rgb_nat:
+      d.sensor === 'LC08'
+        ? '4-3-2'
+        : '3-2-1',
+
+    fuente: 'USGS Landsat C2 L2',
+
+    zona: ZONA,
+
+    limite: LIMITE_FUENTE,
+
+    pais: 'Paraguay',
+
+    instit: 'Agencia Espacial del Paraguay',
+
+    lab: 'GEOlab',
+
+    autor: 'Ing. Thanya Idoyaga',
+
+    buffer_m: 3000,
+
+    vis_nodata: 65535,
+
+    ras_nodata: 255,
+
+    proc_utc: ee.Date(Date.now())
+      .format('yyyy-MM-dd HH:mm:ss', 'UTC'),
+
+    analizado: e ? 1 : 0
+
+  };
+
+  // Agregar resultados si se calculo inundacion.
+
+  if (e) {
+
+    md.metodo = 'MNDWI';
+
+    md.umbral = e.umbral;
+
+    md.ref_ini = e.refInicio;
+
+    md.ref_fin = e.refFin;
+
+    md.ref_pct = REF_PCT;
+
+    md.ref_min = REF_MIN;
+
+    md.ref_fuente = 'JRC GSW 1.4';
+
+    md.den_min = 0.01;
+
+    md.conectiv = 4;
+
+    md.qa_mask = 'QA_PIXEL bits 0-5; QA_RADSAT=0';
+
+    md.clase = 'Posible inundacion';
+
+    md.total_ha =
+      e.comparable > 0
+        ? e.ha
+        : -9999;
+
+    md.total_km2 =
+      e.comparable > 0
+        ? e.ha / 100
+        : -9999;
+
+    md.agua_ha =
+      e.valida > 0
+        ? Number(e.areas.agua || 0)
+        : -9999;
+
+    md.perm_ha =
+      e.comparable > 0
+        ? Number(e.areas.permanente || 0)
+        : -9999;
+
+    md.sinref_ha =
+      e.valida > 0
+        ? Number(e.areas.sinref || 0)
+        : -9999;
+
+    md.aoi_ha = Number(
+      e.areas.total || 0
+    );
+
+    md.valida_ha = e.valida;
+
+    md.comp_ha = e.comparable;
+
+    md.cob_val = e.cv;
+
+    md.cob_comp = e.cc;
+
+  }
+
+  return md;
+
+}
+
+
+// ============================================================
+// 16. NOMBRE AUTOMATICO DE ARCHIVOS
+// ============================================================
+
+function nombreArchivo(s, producto, esAnalisis) {
+
+  var d = s.seleccion.d;
+
+  var nombre =
+
+    'GEOlab_Asuncion_' +
+
+    'OBJ_' +
+    s.ev.fecha.replace(/-/g, '') +
+
+    '_IMG_' +
+    d.fecha.replace(/-/g, '') +
+
+    '_' + d.sensor +
+
+    '_P' + d.path +
+
+    '_R' + d.row;
+
+  if (esAnalisis && s.resultado) {
+
+    nombre +=
+
+      '_U' +
+
+      String(s.resultado.umbral)
+        .replace('-', 'm')
+        .replace('.', 'p');
+
+  }
+
+  return nombre + '_' + producto;
+
+}
+
+
+// ============================================================
+// 17. FUNCION GENERAL EXPORTAR GEOTIFF
+// ============================================================
+
+function exportarTIF(
+  imagen,
+  region,
+  nombre,
+  nodata
+) {
+
+  Export.image.toDrive({
+
+    image: imagen,
+
+    description: nombre,
+
+    folder: DRIVE,
+
+    fileNamePrefix: nombre,
+
+    region: region,
+
+    crs: CRS,
+
+    scale: SCALE,
+
+    maxPixels: 1e9,
+
+    fileFormat: 'GeoTIFF',
+
+    formatOptions: {
+
+      cloudOptimized: true,
+
+      noData: nodata
+
+    }
+
+  });
+
+}
+
+
+// ============================================================
+// 18. EXPORTAR IMAGEN SATELITAL RGB O FALSO COLOR
+// ============================================================
+
+function exportarImagen(s, tipo) {
+
+  if (!s.seleccion) {
+
+    s.salida.setValue(
+      'Primero seleccionar una imagen.'
+    );
+
+    return;
+
+  }
+
+  var original = s.seleccion.p.original;
+
+  var vis = tipo === 'RGB'
+    ? VIS_RGB
+    : VIS_FALSO;
+
+  // Convertir la imagen a una composicion
+  // visualizada igual a la que aparece en GEE.
+
+  var imagen = original
+
+    .clip(contexto)
+
+    .visualize(vis)
+
+    .rename(['R', 'G', 'B'])
+
+    .toUint16()
+
+    .unmask(65535, false);
+
+  var nombre = nombreArchivo(
+    s,
+    tipo,
+    false
+  );
+
+  exportarTIF(
+    imagen,
+    contexto,
+    nombre,
+    65535
+  );
+
+  s.salida.setValue(
+
+    'Tarea ' + tipo +
+    ' creada. Ir a Tasks > Run.'
+
+  );
+
+  print('Imagen exportada:', nombre);
+
+}
+
+
+// ============================================================
+// 19. EXPORTAR SUPERFICIE INUNDADA GEOTIFF
+// ============================================================
+
+function exportarInundacionTIF(s) {
+
+  if (!s.resultado) {
+
+    s.salida.setValue(
+      'Primero calcular superficie inundada.'
+    );
+
+    return;
+
+  }
+
+  var e = s.resultado;
+
+  if (e.comparable <= 0) {
+
+    s.salida.setValue(
+      'No existe cobertura comparable.'
+    );
+
+    return;
+
+  }
+
+  // Clasificacion raster:
+  // 0 = No clasificado como inundado
+  // 1 = Posible inundacion
+  // 255 = Sin datos o referencia insuficiente
+
+  var imagen = e.mascara
+
+    .rename('inundacion')
+
+    .toByte()
+
+    .clip(aoi)
+
+    .unmask(255, false);
+
+  var nombre = nombreArchivo(
+
+    s,
+
+    'INUNDACION_RASTER',
+
+    true
+
+  );
+
+  exportarTIF(
+
+    imagen,
+
+    aoi,
+
+    nombre,
+
+    255
+
+  );
+
+  s.salida.setValue(
+
+    'Tarea GeoTIFF inundacion creada. ' +
+    'Ir a Tasks > Run.'
+
+  );
+
+  print('Raster exportado:', nombre);
+
+}
+
+
+// ============================================================
+// 20. EXPORTAR POLIGONOS SHP Y GEOJSON
+// ============================================================
+
+function exportarPoligonos(s, formato) {
+
+  var e = s.resultado;
+
+  if (!e) {
+
+    s.salida.setValue(
+      'Primero calcular superficie inundada.'
+    );
+
+    return;
+
+  }
+
+  if (e.ha <= 0 || e.comparable <= 0) {
+
+    s.salida.setValue(
+      'Sin poligonos exportables.'
+    );
+
+    return;
+
+  }
+
+  // Vectorizacion bajo demanda.
+
+  var mascara = e.mascara
+
+    .selfMask()
+
+    .toByte()
+
+    .rename('inundado')
+
+    .clip(aoi);
+
+  var pixel = ee.Image.pixelArea()
+
+    .updateMask(mascara)
+
+    .rename('area_m2');
+
+  var md = metadatos(
+    s,
+    'INUNDACION_VECTOR'
+  );
+
+  var poligonos = mascara
+
+    .addBands(pixel)
+
+    .reduceToVectors({
+
+      geometry: aoi,
+
+      crs: CRS,
+
+      scale: SCALE,
+
+      geometryType: 'polygon',
+
+      eightConnected: false,
+
+      labelProperty: 'inundado',
+
+      reducer: ee.Reducer.sum()
+        .setOutputs(['area_m2']),
+
+      maxPixels: 1e8,
+
+      tileScale: 4,
+
+      bestEffort: false
+
+    })
+
+    .map(function(f) {
+
+      var m2 = ee.Number(
+        f.get('area_m2')
+      );
+
+      return f.set(md).set({
+
+        area_m2: m2,
+
+        area_ha: m2.divide(10000),
+
+        area_km2: m2.divide(1000000)
+
+      });
+
+    });
+
+  var nombre = nombreArchivo(
+
+    s,
+
+    'INUNDACION_' + formato,
+
+    true
+
+  );
+
+  Export.table.toDrive({
+
+    collection: poligonos,
+
+    description: nombre,
+
+    folder: DRIVE,
+
+    fileNamePrefix: nombre,
+
+    fileFormat: formato
+
+  });
+
+  s.salida.setValue(
+
+    'Tarea ' + formato +
+    ' creada. Ir a Tasks > Run.'
+
+  );
+
+  print('Exportacion vectorial:', nombre);
+
+}
+
+
+// ============================================================
+// 21. EXPORTAR METADATOS CSV
+// ============================================================
+
+function exportarCSV(s) {
+
+  if (!s.seleccion) return;
+
+  var md = metadatos(
+    s,
+    'METADATOS_ESCENA'
+  );
+
+  // Registrar parametros de visualizacion.
+
+  md.rgb_min = 0.02;
+  md.rgb_max = 0.30;
+  md.rgb_gamma = 1.2;
+
+  md.fc_min = '0,0,0';
+  md.fc_max = '0.30,0.40,0.18';
+  md.fc_gamma = 1.15;
+
+  var tabla = ee.FeatureCollection([
+
+    ee.Feature(null, md)
+
+  ]);
+
+  var nombre = nombreArchivo(
+
+    s,
+
+    'METADATOS',
+
+    !!s.resultado
+
+  );
+
+  Export.table.toDrive({
+
+    collection: tabla,
+
+    description: nombre,
+
+    folder: DRIVE,
+
+    fileNamePrefix: nombre,
+
+    fileFormat: 'CSV'
+
+  });
+
+  s.salida.setValue(
+
+    'Tarea CSV creada. Ir a Tasks > Run.'
+
+  );
+
+}
+
+
+// ============================================================
+// 22. EXPORTAR TODAS LAS IMAGENES
+// ============================================================
+
+function exportarTodasImagenes(s) {
+
+  if (!s.seleccion) return;
+
+  exportarImagen(s, 'RGB');
+
+  exportarImagen(s, 'FALSO_COLOR');
+
+  exportarCSV(s);
+
+  s.salida.setValue(
+
+    '3 tareas creadas: RGB, falso color y CSV. ' +
+    'Ir a Tasks.'
+
+  );
+
+}
+
+
+// ============================================================
+// 23. EXPORTAR TODOS LOS PRODUCTOS
+// ============================================================
+
+function exportarTodo(s) {
+
+  if (!s.seleccion) return;
+
+  if (!s.resultado) {
+
+    s.salida.setValue(
+
+      'Primero calcular superficie inundada.'
+
+    );
+
+    return;
+
+  }
+
+  var cantidad = 3;
+
+  // Imagenes satelitales y metadatos.
+
+  exportarImagen(s, 'RGB');
+
+  exportarImagen(s, 'FALSO_COLOR');
+
+  exportarCSV(s);
+
+  // Raster de inundacion.
+
+  if (s.resultado.comparable > 0) {
+
+    exportarInundacionTIF(s);
+
+    cantidad++;
+
+  }
+
+  // Poligonos.
+
+  if (
+    s.resultado.ha > 0 &&
+    s.resultado.comparable > 0
+  ) {
+
+    exportarPoligonos(s, 'SHP');
+
+    exportarPoligonos(s, 'GeoJSON');
+
+    cantidad += 2;
+
+  }
+
+  s.salida.setValue(
+
+    cantidad +
+
+    ' tareas creadas. Ejecutarlas desde Tasks.'
+
+  );
+
+}
+
+
+// ============================================================
+// 24. CONTROLES POR EVENTO HISTORICO
+// ============================================================
+
+estados.forEach(function(s) {
+
+  separador();
+
+  panel.add(titulo(s.ev.titulo));
+
+  panel.add(texto(
+    'Ventana de busqueda (+/- dias)'
+  ));
+
+  s.dias = ui.Select({
+
+    items: [
+      '15', '30', '60', '90', '180'
+    ],
+
+    value: '30',
+
+    style: {stretch: 'horizontal'}
+
+  });
+
+  panel.add(s.dias);
+
+  s.selector = ui.Select({
+
+    items: [],
+
+    placeholder: 'Buscando imagenes...',
+
+    disabled: true,
+
+    style: {stretch: 'horizontal'}
+
+  });
+
+  panel.add(s.selector);
+
+  s.estado = texto(
+    'Consultando catalogo...'
+  );
+
+  panel.add(s.estado);
+
+
+  // --------------------------------------------------------
+  // DESCARGAR IMAGENES SATELITALES
+  // --------------------------------------------------------
+
+  panel.add(titulo(
+    'Imagenes satelitales'
+  ));
+
+  s.rgbExport = ui.Button({
+
+    label: 'RGB (.tif)',
+
+    disabled: true,
+
+    onClick: function() {
+
+      exportarImagen(s, 'RGB');
+
+    }
+
+  });
+
+  s.falsoExport = ui.Button({
+
+    label: 'Falso color (.tif)',
+
+    disabled: true,
+
+    onClick: function() {
+
+      exportarImagen(s, 'FALSO_COLOR');
+
+    }
+
+  });
+
+  panel.add(ui.Panel(
+
+    [s.rgbExport, s.falsoExport],
+
+    ui.Panel.Layout.flow('horizontal')
+
+  ));
+
+  panel.add(ui.Button({
+
+    label: 'Exportar ambas imagenes + metadatos',
+
+    style: {stretch: 'horizontal'},
+
+    onClick: function() {
+
+      exportarTodasImagenes(s);
+
+    }
+
+  }));
+
+
+  // --------------------------------------------------------
+  // CALCULO DE SUPERFICIE
+  // --------------------------------------------------------
+
+  panel.add(titulo(
+    'Superficie inundada'
+  ));
+
+  panel.add(texto('Umbral MNDWI'));
+
+  s.umbral = ui.Slider({
+
+    min: -0.2,
+
+    max: 0.5,
+
+    value: 0,
+
+    step: 0.05,
+
+    style: {stretch: 'horizontal'}
+
+  });
+
+  panel.add(s.umbral);
+
+  s.boton = ui.Button({
+
+    label: 'Calcular superficie inundada',
+
+    disabled: true,
+
+    style: {stretch: 'horizontal'},
+
+    onClick: function() {
+
+      analizar(s);
+
+    }
+
+  });
+
+  panel.add(s.boton);
+
+  s.area = ui.Label('-- ha', {
+
+    fontSize: '25px',
+
+    fontWeight: 'bold',
+
+    color: '#0891B2'
+
+  });
+
+  panel.add(s.area);
+
+  s.detalle = texto('');
+
+  panel.add(s.detalle);
+
+
+  // --------------------------------------------------------
+  // DESCARGAR SUPERFICIE INUNDADA
+  // --------------------------------------------------------
+
+  panel.add(titulo(
+    'Exportar superficie inundada'
+  ));
+
+  s.shp = ui.Button({
+
+    label: 'SHP',
+
+    disabled: true,
+
+    onClick: function() {
+
+      exportarPoligonos(s, 'SHP');
+
+    }
+
+  });
+
+  s.geo = ui.Button({
+
+    label: 'GeoJSON',
+
+    disabled: true,
+
+    onClick: function() {
+
+      exportarPoligonos(s, 'GeoJSON');
+
+    }
+
+  });
+
+  s.tif = ui.Button({
+
+    label: 'GeoTIFF',
+
+    disabled: true,
+
+    onClick: function() {
+
+      exportarInundacionTIF(s);
+
+    }
+
+  });
+
+  panel.add(ui.Panel(
+
+    [s.shp, s.geo, s.tif],
+
+    ui.Panel.Layout.flow('horizontal')
+
+  ));
+
+
+  // --------------------------------------------------------
+  // METADATOS
+  // --------------------------------------------------------
+
+  s.csv = ui.Button({
+
+    label: 'Exportar metadatos CSV',
+
+    disabled: true,
+
+    style: {stretch: 'horizontal'},
+
+    onClick: function() {
+
+      exportarCSV(s);
+
+    }
+
+  });
+
+  panel.add(s.csv);
+
+
+  // --------------------------------------------------------
+  // EXPORTAR TODOS LOS PRODUCTOS
+  // --------------------------------------------------------
+
+  panel.add(ui.Button({
+
+    label: 'EXPORTAR TODO',
+
+    style: {
+
+      stretch: 'horizontal',
+
+      fontWeight: 'bold',
+
+      color: '#16465B'
+
+    },
+
+    onClick: function() {
+
+      exportarTodo(s);
+
+    }
+
+  }));
+
+  s.salida = texto('');
+
+  panel.add(s.salida);
+
+
+  // --------------------------------------------------------
+  // EVENTOS
+  // --------------------------------------------------------
+
+  s.dias.onChange(function() {
+
+    buscar(s);
+
+  });
+
+  s.selector.onChange(function() {
+
+    cargarImagen(s, true);
+
+  });
+
+  s.umbral.onChange(function() {
+
+    invalidar(s);
+
+    s.detalle.setValue(
+
+      'Umbral modificado. Volver a calcular.'
+
+    );
+
+  });
+
+});
+
+
+// ============================================================
+// 25. LEYENDA
+// ============================================================
+
+separador();
+
+panel.add(titulo('Leyenda'));
+
+function leyenda(color, nombre) {
+
+  panel.add(ui.Panel([
+
+    ui.Label('', {
+
+      backgroundColor: color,
+
+      padding: '8px',
+
+      margin: '3px 6px'
+
+    }),
+
+    texto(nombre)
+
+  ], ui.Panel.Layout.flow('horizontal')));
+
+}
+
+leyenda(
+  '#00FFFF',
+  'Posible superficie inundada'
+);
+
+leyenda(
+  '#1764AD',
+  'Agua permanente detectada'
+);
+
+leyenda(
+  '#FF4444',
+  'Limite de Capital'
+);
+
+panel.add(texto(
+  'Falso color: SWIR1 - NIR - Verde.'
+));
+
+separador();
+
+panel.add(titulo('Exportaciones'));
+
+panel.add(texto(
+
+  'Carpeta Google Drive: ' + DRIVE
+
+));
+
+panel.add(texto(
+
+  'Imagenes satelitales: Capital y 3 km de contexto.'
+
+));
+
+panel.add(texto(
+
+  'Superficie inundada: solamente Capital.'
+
+));
+
+panel.add(texto(
+
+  'Resolucion: 30 m | UTM 21S.'
+
+));
+
+panel.add(texto(
+
+  'Raster inundacion: 0 = no clasificado como ' +
+  'inundado; 1 = inundacion; 255 = sin datos.'
+
+));
+
+separador();
+
+panel.add(texto(
+
+  'Fuentes: USGS Landsat Collection 2 Level 2, ' +
+
+  'JRC Global Surface Water 1.4 y ' +
+
+  LIMITE_FUENTE + '.'
+
+));
+
+panel.add(texto(
+
+  'Estimacion preliminar mediante teledeteccion. ' +
+
+  'No constituye una alerta oficial.'
+
+));
+
+panel.add(texto(
+
+  'Desarrollado por Ing. Thanya Idoyaga'
+
+));
+
+
+// ============================================================
+// 26. INICIAR VISOR
+// ============================================================
+
+// Solo consultar las escenas disponibles.
+// No calcular superficies ni vectorizar al iniciar.
+
+estados.forEach(function(s) {
+
+  buscar(s);
+
+});
+
+print(
+  'Limite seleccionado:',
+  capital
+);

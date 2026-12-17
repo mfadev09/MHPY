@@ -1,0 +1,117 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    color: #0f172a;
+    background-color: #f8fafc;
+    -webkit-font-smoothing: antialiased;
+    color-scheme: light;
+  }
+
+  html.dark {
+    color: #f1f5f9;
+    background-color: #090d16;
+    color-scheme: dark;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.dark .leaflet-popup-content-wrapper,
+.dark .leaflet-popup-tip {
+  background-color: #0f172a;
+  color: #f1f5f9;
+  border: 1px solid #334155;
+}
+
+.dark .leaflet-control-zoom a {
+  background-color: #0f172a;
+  color: #e2e8f0;
+  border-color: #334155;
+}
+
+.dark .leaflet-control-zoom a:hover {
+  background-color: #1e293b;
+  color: #ffffff;
+}
+
+.dark .leaflet-control-attribution {
+  background-color: rgba(15, 23, 42, 0.8);
+  color: #94a3b8;
+}
+
+.dark .leaflet-control-attribution a {
+  color: #38bdf8;
+}
+
+.map-popup-root {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: #0f172a;
+}
+
+.map-popup-title {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.map-popup-id {
+  color: #64748b;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.map-popup-meta {
+  color: #475569;
+  line-height: 1.45;
+}
+
+.map-popup-divider {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.map-popup-link {
+  color: #0369a1;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.dark .map-popup-root,
+.dark .map-popup-title {
+  color: #f1f5f9;
+}
+
+.dark .map-popup-id {
+  color: #94a3b8;
+}
+
+.dark .map-popup-meta {
+  color: #cbd5e1;
+}
+
+.dark .map-popup-divider {
+  border-top-color: #334155;
+}
+
+.dark .map-popup-link {
+  color: #38bdf8;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

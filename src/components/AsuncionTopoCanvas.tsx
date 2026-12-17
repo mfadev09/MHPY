@@ -1,0 +1,3869 @@
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import L from 'leaflet';
+import {apiUrl} from '../utils/apiBase';
+import buffer from '@turf/buffer';
+import booleanPointInPolygon from '@turf/boolean-point-in-polygon';
+import bbox from '@turf/bbox';
+import distance from '@turf/distance';
+import type {Feature, MultiPolygon, Polygon} from 'geojson';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  Download,
+  Droplets,
+  Layers,
+  LocateFixed,
+  SlidersHorizontal,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  ASUNCION_LANDMARKS,
+  AsuncionLandmark,
+  computeFloodRiskIndex,
+  distanceToPolygonKm,
+  getDistrictBoundaryPolygon,
+  getDistrictHousingPolygons2026,
+  getFloodRiskRgb,
+  getHypsometricColor,
+  getInterestingLocationFact,
+  getZoneForElevation,
+  hexToRgb,
+  isInsidePolygon,
+  latLonToOffsetKm,
+  offsetKmToLatLon,
+  sampleDistrictElevation,
+  sampleDistrictSlopeDeg,
+} from '../data/asuncionTopography';
+import {ParaguayDistrict} from '../data/paraguayDistricts';
+import {AoiMode} from '../utils/geeScriptGenerator';
+import {
+  fetchTerrariumTilePixels,
+  getCachedTerrariumTile,
+  prefetchTerrariumBounds,
+  readElevFromPixels,
+  sampleCachedTerrariumElevation,
+  sampleRealTerrariumElevation,
+} from '../utils/terrariumElevation';
+import {
+  parseOpenBuildingsFile,
+  parseShapefileBuildings,
+} from '../utils/openBuildingsParser';
+import type {LiveHydroSummary} from './HydrologyLivePanel';
+import {
+  computeCombinedDemographicExposure,
+  type IneDistrictCensusStats,
+} from '../utils/ineCensusClient';
+import {
+  SentinelWaterOverlayLayer,
+  type S1SarMethod,
+  type S2OpticalIndex,
+  type S2WaterScenesResponse,
+  type SatelliteSensorMode,
+  type SatelliteWaterMetrics,
+  type SatelliteWaterViewMode,
+  type SentinelSpatialMask,
+} from '../utils/sentinelWaterLayer';
+import {
+  buildDemZoneMask,
+  hydrateDemSpatialGrid,
+  runHydraulicFloodBfs,
+  sampleHydraulicBfsAtLatLon,
+  type HydraulicFloodBfsResult,
+} from '../utils/hydraulicFloodBfs';
+import type {SatelliteTelemetrySnapshot} from '../utils/executiveReportExporter';
+import type {EvaluatedShelter} from '../utils/shelterExcelParser';
+
+export interface LiveMapSummary {
+  activePointLabel: string;
+  activeLat: number;
+  activeLon: number;
+  activeElevM: number;
+  activeSlopeDeg: number;
+  activeHeightAboveRiverM: number;
+  activeIriScore: number;
+  activeRiskLevel: string;
+  activeZoneLabel: string;
+  inDistrict: boolean;
+  floodedDistrictKm2: number;
+  floodedBuffer5kmKm2: number;
+  floodedTotalKm2: number;
+  satFloodedDistrictKm2: number | null;
+  satFloodedBuffer5kmKm2: number | null;
+  satFloodedTotalKm2: number | null;
+  buildingsTotalCount: number;
+  buildingsTotalUnits: number;
+  buildingsAtRiskCount: number;
+  buildingsAtRiskUnits: number;
+  estimatedPopAtRiskTotal: number;
+  estimatedPopCoveredTotal: number;
+  calibratedPopFactor: number;
+  dwellingStockCoveragePct: number | null;
+  pctDistrictPopAtRisk: number | null;
+  buildingsSourceLabel: string;
+}
+
+interface AsuncionTopoCanvasProps {
+  aoiMode: AoiMode;
+  district: ParaguayDistrict;
+  centerLat: number;
+  centerLon: number;
+  radiusKm: number;
+  riverBaselineM: number;
+  contourIntervalM: number;
+  showHillshade: boolean;
+  showContours: boolean;
+  showHousingPolygons: boolean;
+  liveHydro?: LiveHydroSummary;
+  ineStats?: IneDistrictCensusStats | null;
+  onLiveMapSummaryChange?: (summary: LiveMapSummary) => void;
+  sensorMode?: SatelliteSensorMode;
+  onSensorModeChange?: (mode: SatelliteSensorMode) => void;
+  s2Index?: S2OpticalIndex;
+  onS2IndexChange?: (val: S2OpticalIndex) => void;
+  s1Method?: S1SarMethod;
+  onS1MethodChange?: (val: S1SarMethod) => void;
+  mndwiThreshold?: number;
+  onMndwiThresholdChange?: (val: number) => void;
+  sarDbThreshold?: number;
+  onSarDbThresholdChange?: (val: number) => void;
+  sdwiThreshold?: number;
+  onSdwiThresholdChange?: (val: number) => void;
+  otsuBiasDb?: number;
+  onOtsuBiasDbChange?: (val: number) => void;
+  onSatelliteTelemetryChange?: (telemetry: SatelliteTelemetrySnapshot) => void;
+  onExportSatelliteCsv?: () => void;
+  shelters?: EvaluatedShelter[];
+  isVisible?: boolean;
+}
+
+type MapRenderMode = 'hypsometric' | 'flood-risk' | 'classes';
+type BasemapId = 'esri' | 'sentinel' | 'osm';
+
+interface InspectedPoint {
+  lat: number;
+  lon: number;
+  label: string;
+}
+
+interface RealDistrictGeoResponse {
+  source: string;
+  shapeName: string;
+  feature: Feature<Polygon | MultiPolygon>;
+}
+
+interface RealBuildingFootprint {
+  id: string;
+  centerLat: number;
+  centerLon: number;
+  areaM2: number;
+  unitsEstimated: number;
+  vertices: Array<{lat: number; lon: number}>;
+}
+
+interface BuildingsApiResponse {
+  source: string;
+  count: number;
+  buildings: RealBuildingFootprint[];
+}
+
+interface TerrariumRenderConfig {
+  renderMode: MapRenderMode;
+  riverBaselineM: number;
+  districtDatumM: number;
+  contourIntervalM: number;
+  showHillshade: boolean;
+  showContours: boolean;
+  highlightSafeZones: boolean;
+  useConnectedBfs: boolean;
+  bfsResult: HydraulicFloodBfsResult | null;
+  minElevM: number;
+  maxElevM: number;
+}
+
+const BASEMAP_SOURCES: Record<
+  BasemapId,
+  {label: string; url: string; attribution: string; maxZoom: number}
+> = {
+  esri: {
+    label: 'Satélite HD (Esri)',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    attribution: 'Imágenes: Esri World Imagery',
+    maxZoom: 18,
+  },
+  sentinel: {
+    label: 'Sentinel-2 Cloudless',
+    url: 'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/{z}/{y}/{x}.jpg',
+    attribution: 'Sentinel-2 Cloudless 2024 (EOX)',
+    maxZoom: 15,
+  },
+  osm: {
+    label: 'Mapa Vial (OSM)',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: '© OpenStreetMap contributors',
+    maxZoom: 18,
+  },
+};
+
+class TerrariumOverlayLayer extends L.GridLayer {
+  private cfg: TerrariumRenderConfig;
+  private onTileDecoded?: () => void;
+
+  constructor(
+    cfg: TerrariumRenderConfig,
+    options?: L.GridLayerOptions,
+    onTileDecoded?: () => void
+  ) {
+    super(options);
+    this.cfg = cfg;
+    this.onTileDecoded = onTileDecoded;
+  }
+
+  updateConfig(nextCfg: TerrariumRenderConfig) {
+    const prev = this.cfg;
+    if (
+      prev.renderMode === nextCfg.renderMode &&
+      prev.riverBaselineM === nextCfg.riverBaselineM &&
+      prev.districtDatumM === nextCfg.districtDatumM &&
+      prev.contourIntervalM === nextCfg.contourIntervalM &&
+      prev.showHillshade === nextCfg.showHillshade &&
+      prev.showContours === nextCfg.showContours &&
+      prev.highlightSafeZones === nextCfg.highlightSafeZones &&
+      prev.useConnectedBfs === nextCfg.useConnectedBfs &&
+      prev.bfsResult === nextCfg.bfsResult &&
+      prev.minElevM === nextCfg.minElevM &&
+      prev.maxElevM === nextCfg.maxElevM
+    ) {
+      return;
+    }
+    this.cfg = nextCfg;
+    this.redraw();
+  }
+
+  createTile(coords: L.Coords, done: L.DoneCallback): HTMLElement {
+    const tile = document.createElement('canvas');
+    const size = this.getTileSize();
+    tile.width = size.x;
+    tile.height = size.y;
+
+    const cfgSnapshot = {...this.cfg};
+    const wasCached = Boolean(getCachedTerrariumTile(coords.z, coords.x, coords.y));
+
+    fetchTerrariumTilePixels(coords.z, coords.x, coords.y)
+      .then((pixels) => {
+        if (!pixels) {
+          done(undefined, tile);
+          return;
+        }
+        const ctx = tile.getContext('2d');
+        if (!ctx) {
+          done(undefined, tile);
+          return;
+        }
+
+        const w = tile.width;
+        const h = tile.height;
+        const out = ctx.createImageData(w, h);
+        const outData = out.data;
+
+        // Approximate latitude of tile center for slope scale
+        const n = Math.pow(2, coords.z);
+        const latRad = Math.atan(
+          Math.sinh(Math.PI * (1 - (2 * (coords.y + 0.5)) / n))
+        );
+        const metersPerPixel =
+          (156543.03392 * Math.cos(latRad)) / Math.pow(2, coords.z);
+
+        const elevArr = new Float32Array(w * h);
+        for (let py = 0; py < h; py++) {
+          for (let px = 0; px < w; px++) {
+            elevArr[py * w + px] = readElevFromPixels(pixels, px, py);
+          }
+        }
+
+        const bfsRes = cfgSnapshot.bfsResult;
+        const useBfsOverlay =
+          cfgSnapshot.useConnectedBfs && Boolean(bfsRes?.realDemReady);
+        const bfsGrid = useBfsOverlay && bfsRes ? bfsRes.grid : null;
+        const bfsStateArr = useBfsOverlay && bfsRes ? bfsRes.stateArr : null;
+        const bfsElevArr = bfsGrid ? bfsGrid.elevArr : null;
+        const bfsCols = bfsGrid ? bfsGrid.cols : 0;
+        const bfsRows = bfsGrid ? bfsGrid.rows : 0;
+        const bfsSouth = bfsGrid ? bfsGrid.south : 0;
+        const bfsDLat = bfsGrid ? bfsGrid.dLat : 1;
+
+        let bfsGxRow: Int16Array | null = null;
+        if (bfsGrid) {
+          bfsGxRow = new Int16Array(w);
+          const bfsWest = bfsGrid.west;
+          const bfsDLon = bfsGrid.dLon;
+          for (let px = 0; px < w; px++) {
+            const pLon = ((coords.x + (px + 0.5) / w) / n) * 360 - 180;
+            const gx = Math.floor((pLon - bfsWest) / bfsDLon);
+            bfsGxRow[px] = gx >= 0 && gx < bfsCols ? gx : -1;
+          }
+        }
+
+        for (let py = 0; py < h; py++) {
+          let bfsGy = -1;
+          if (bfsGrid) {
+            const yNorm = (coords.y + (py + 0.5) / h) / n;
+            const pLat =
+              (Math.atan(Math.sinh(Math.PI * (1 - 2 * yNorm))) * 180) / Math.PI;
+            const gy = Math.floor((pLat - bfsSouth) / bfsDLat);
+            if (gy >= 0 && gy < bfsRows) {
+              bfsGy = gy;
+            }
+          }
+          const bfsRowOffset = bfsGy >= 0 ? bfsGy * bfsCols : -1;
+
+          for (let px = 0; px < w; px++) {
+            const idx = py * w + px;
+            const elev = elevArr[idx];
+
+            let slopeDeg = 0;
+            if (px > 0 && px < w - 1 && py > 0 && py < h - 1) {
+              const dzDx =
+                (elevArr[idx + 1] - elevArr[idx - 1]) / (2 * metersPerPixel);
+              const dzDy =
+                (elevArr[(py - 1) * w + px] - elevArr[(py + 1) * w + px]) /
+                (2 * metersPerPixel);
+              slopeDeg =
+                (Math.atan(Math.sqrt(dzDx * dzDx + dzDy * dzDy)) * 180) / Math.PI;
+            }
+
+            let bfsState = -1;
+            if (bfsRowOffset >= 0 && bfsGxRow && bfsStateArr && bfsElevArr) {
+              const gx = bfsGxRow[px];
+              if (gx >= 0) {
+                const bfsIdx = bfsRowOffset + gx;
+                if (!Number.isNaN(bfsElevArr[bfsIdx])) {
+                  bfsState = bfsStateArr[bfsIdx];
+                }
+              }
+            }
+
+            const risk = computeFloodRiskIndex(
+              elev,
+              slopeDeg,
+              cfgSnapshot.riverBaselineM,
+              {
+                districtDatumM: cfgSnapshot.districtDatumM,
+                hydraulicallyConnected: bfsState === -1 ? null : bfsState !== 3,
+              }
+            );
+            const isSafe = risk.level === 'Bajo';
+
+            let rgb: [number, number, number];
+            if (cfgSnapshot.renderMode === 'hypsometric') {
+              rgb = getHypsometricColor(
+                elev,
+                cfgSnapshot.minElevM,
+                cfgSnapshot.maxElevM
+              );
+            } else if (cfgSnapshot.renderMode === 'flood-risk') {
+              rgb = getFloodRiskRgb(risk.iriScore);
+            } else {
+              rgb = hexToRgb(
+                getZoneForElevation(elev, cfgSnapshot.riverBaselineM).color
+              );
+            }
+
+            if (
+              useBfsOverlay &&
+              bfsState !== -1 &&
+              cfgSnapshot.renderMode === 'flood-risk'
+            ) {
+              if (bfsState === 2) {
+                rgb = [
+                  Math.round(rgb[0] * 0.65 + 220 * 0.35),
+                  Math.round(rgb[1] * 0.65 + 38 * 0.35),
+                  Math.round(rgb[2] * 0.65 + 38 * 0.35),
+                ];
+              } else if (bfsState === 3) {
+                rgb = [
+                  Math.round(rgb[0] * 0.58 + 202 * 0.42),
+                  Math.round(rgb[1] * 0.58 + 138 * 0.42),
+                  Math.round(rgb[2] * 0.58 + 4 * 0.42),
+                ];
+              }
+            }
+
+            if (
+              cfgSnapshot.highlightSafeZones &&
+              isSafe &&
+              cfgSnapshot.renderMode !== 'flood-risk'
+            ) {
+              rgb = [
+                Math.round(rgb[0] * 0.52 + 0 * 0.48),
+                Math.round(rgb[1] * 0.52 + 200 * 0.48),
+                Math.round(rgb[2] * 0.52 + 150 * 0.48),
+              ];
+            }
+
+            let shade = 1.0;
+            if (
+              cfgSnapshot.showHillshade &&
+              px > 0 &&
+              px < w - 1 &&
+              py > 0 &&
+              py < h - 1
+            ) {
+              const dzDx =
+                (elevArr[idx + 1] - elevArr[idx - 1]) / (2 * metersPerPixel);
+              const dzDy =
+                (elevArr[(py - 1) * w + px] - elevArr[(py + 1) * w + px]) /
+                (2 * metersPerPixel);
+              const slopeRad = Math.atan(Math.sqrt(dzDx * dzDx + dzDy * dzDy));
+              const aspectRad = Math.atan2(dzDy, -dzDx);
+              const zenith = (45 * Math.PI) / 180;
+              const azimuth = (315 * Math.PI) / 180;
+              const hill =
+                Math.cos(zenith) * Math.cos(slopeRad) +
+                Math.sin(zenith) *
+                  Math.sin(slopeRad) *
+                  Math.cos(azimuth - aspectRad);
+              shade = 0.72 + Math.max(0, Math.min(1, hill)) * 0.44;
+            }
+
+            let r = Math.min(255, Math.round(rgb[0] * shade));
+            let g = Math.min(255, Math.round(rgb[1] * shade));
+            let b = Math.min(255, Math.round(rgb[2] * shade));
+
+            if (cfgSnapshot.showContours && px < w - 1 && py < h - 1) {
+              const bin = Math.floor(elev / cfgSnapshot.contourIntervalM);
+              const binR = Math.floor(
+                elevArr[idx + 1] / cfgSnapshot.contourIntervalM
+              );
+              const binD = Math.floor(
+                elevArr[(py + 1) * w + px] / cfgSnapshot.contourIntervalM
+              );
+              if (bin !== binR || bin !== binD) {
+                r = Math.round(r * 0.3 + 15 * 0.7);
+                g = Math.round(g * 0.3 + 23 * 0.7);
+                b = Math.round(b * 0.3 + 42 * 0.7);
+              }
+            }
+
+            const pOut = idx * 4;
+            outData[pOut] = r;
+            outData[pOut + 1] = g;
+            outData[pOut + 2] = b;
+            outData[pOut + 3] = 255;
+          }
+        }
+
+        ctx.putImageData(out, 0, 0);
+        if (!wasCached) {
+          this.onTileDecoded?.();
+        }
+        done(undefined, tile);
+      })
+      .catch(() => {
+        done(undefined, tile);
+      });
+
+    return tile;
+  }
+}
+
+export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
+  aoiMode,
+  district,
+  centerLat,
+  centerLon,
+  radiusKm,
+  riverBaselineM,
+  contourIntervalM,
+  showHillshade,
+  showContours,
+  showHousingPolygons,
+  liveHydro,
+  ineStats,
+  onLiveMapSummaryChange,
+  sensorMode,
+  onSensorModeChange,
+  s2Index,
+  onS2IndexChange,
+  s1Method,
+  onS1MethodChange,
+  mndwiThreshold,
+  onMndwiThresholdChange,
+  sarDbThreshold,
+  onSarDbThresholdChange,
+  sdwiThreshold,
+  onSdwiThresholdChange,
+  otsuBiasDb,
+  onOtsuBiasDbChange,
+  onSatelliteTelemetryChange,
+  onExportSatelliteCsv,
+  shelters = [],
+  isVisible = true,
+}) => {
+  const mapWrapperRef = useRef<HTMLDivElement | null>(null);
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const leafletMapRef = useRef<L.Map | null>(null);
+  const basemapLayerRef = useRef<L.TileLayer | null>(null);
+  const terrariumLayerRef = useRef<TerrariumOverlayLayer | null>(null);
+  const sentinelWaterLayerRef = useRef<SentinelWaterOverlayLayer | null>(null);
+  const vectorGroupRef = useRef<L.LayerGroup | null>(null);
+  const buildingsGroupRef = useRef<L.LayerGroup | null>(null);
+  const buildingsRendererRef = useRef<L.Canvas | null>(null);
+  const markerLayerRef = useRef<L.LayerGroup | null>(null);
+  const sheltersLayerRef = useRef<L.LayerGroup | null>(null);
+  const selectionLayerRef = useRef<L.LayerGroup | null>(null);
+  const buildingsMapRef = useRef<Map<string, RealBuildingFootprint>>(new Map());
+  const queriedBuildingBoxesRef = useRef<Set<string>>(new Set());
+
+  const [renderMode, setRenderMode] = useState<MapRenderMode>('flood-risk');
+  const [basemap, setBasemap] = useState<BasemapId>('esri');
+  const [overlayOpacity, setOverlayOpacity] = useState<number>(0.54);
+  const [showPolysOverlay, setShowPolysOverlay] = useState<boolean>(
+    showHousingPolygons
+  );
+  const [highlightSafeZones, setHighlightSafeZones] = useState<boolean>(true);
+  const [useConnectedBfs, setUseConnectedBfs] = useState<boolean>(true);
+  const [showSatelliteWater, setShowSatelliteWater] = useState<boolean>(true);
+  const [showSheltersOverlay, setShowSheltersOverlay] = useState<boolean>(true);
+  const [showSarBackdrop, setShowSarBackdrop] = useState<boolean>(true);
+  const [satWaterMode, setSatWaterMode] =
+    useState<SatelliteWaterViewMode>('both');
+  const [localSensorMode, setLocalSensorMode] =
+    useState<SatelliteSensorMode>('fusion');
+  const [localS2Index, setLocalS2Index] = useState<S2OpticalIndex>('mndwi');
+  const [localS1Method, setLocalS1Method] = useState<S1SarMethod>('vv-vh');
+  const [localMndwiThreshold, setLocalMndwiThreshold] = useState<number>(0.0);
+  const [localSarDbThreshold, setLocalSarDbThreshold] = useState<number>(-16.0);
+  const [localSdwiThreshold, setLocalSdwiThreshold] = useState<number>(0.0);
+  const [localOtsuBiasDb, setLocalOtsuBiasDb] = useState<number>(0.0);
+  const satSensorMode = sensorMode ?? localSensorMode;
+  const setSatSensorMode = onSensorModeChange ?? setLocalSensorMode;
+  const activeS2Index = s2Index ?? localS2Index;
+  const setActiveS2Index = onS2IndexChange ?? setLocalS2Index;
+  const activeS1Method = s1Method ?? localS1Method;
+  const setActiveS1Method = onS1MethodChange ?? setLocalS1Method;
+  const activeMndwiThreshold = mndwiThreshold ?? localMndwiThreshold;
+  const setActiveMndwiThreshold =
+    onMndwiThresholdChange ?? setLocalMndwiThreshold;
+  const activeSarDbThreshold = sarDbThreshold ?? localSarDbThreshold;
+  const setActiveSarDbThreshold =
+    onSarDbThresholdChange ?? setLocalSarDbThreshold;
+  const activeSdwiThreshold = sdwiThreshold ?? localSdwiThreshold;
+  const setActiveSdwiThreshold =
+    onSdwiThresholdChange ?? setLocalSdwiThreshold;
+  const activeOtsuBiasDb = otsuBiasDb ?? localOtsuBiasDb;
+  const setActiveOtsuBiasDb = onOtsuBiasDbChange ?? setLocalOtsuBiasDb;
+
+  const [s2Scenes, setS2Scenes] = useState<S2WaterScenesResponse | null>(null);
+  const [s2ScenesLoading, setS2ScenesLoading] = useState<boolean>(false);
+  const [satMetrics, setSatMetrics] = useState<SatelliteWaterMetrics | null>(null);
+  const [selectedPoint, setSelectedPoint] = useState<InspectedPoint>({
+    lat: district.lat,
+    lon: district.lon,
+    label: `Centro de ${district.name}`,
+  });
+  const [hoverPoint, setHoverPoint] = useState<InspectedPoint | null>(null);
+  const [clickPopupOpen, setClickPopupOpen] = useState<boolean>(false);
+  const [popupPixel, setPopupPixel] = useState<{x: number; y: number} | null>(
+    null
+  );
+  const [profilePopupAnchor, setProfilePopupAnchor] = useState<{
+    leftPct: number;
+    topPct: number;
+  } | null>(null);
+  const [profileLatOffsetKm, setProfileLatOffsetKm] = useState<number>(0);
+
+  const [realDistrictFeature, setRealDistrictFeature] = useState<Feature<
+    Polygon | MultiPolygon
+  > | null>(null);
+  const [boundarySourceLabel, setBoundarySourceLabel] = useState<string>(
+    'Cargando límite oficial...'
+  );
+  const [realTerrariumTick, setRealTerrariumTick] = useState<number>(0);
+  const terrariumTickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleTerrariumTick = useCallback(() => {
+    if (terrariumTickTimerRef.current) {
+      clearTimeout(terrariumTickTimerRef.current);
+    }
+    terrariumTickTimerRef.current = setTimeout(() => {
+      terrariumTickTimerRef.current = null;
+      setRealTerrariumTick((t) => t + 1);
+    }, 180);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (terrariumTickTimerRef.current) {
+        clearTimeout(terrariumTickTimerRef.current);
+      }
+    };
+  }, []);
+
+  const [aoiDemReadyKey, setAoiDemReadyKey] = useState<string>('');
+  const [realBuildings, setRealBuildings] = useState<RealBuildingFootprint[]>(
+    []
+  );
+  const [importedBuildings, setImportedBuildings] = useState<
+    RealBuildingFootprint[]
+  >([]);
+  const [importedFileLabel, setImportedFileLabel] = useState<string | null>(
+    null
+  );
+  const [importProgressLabel, setImportProgressLabel] = useState<string | null>(
+    null
+  );
+  const [importError, setImportError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [buildingsStatus, setBuildingsStatus] = useState<
+    'idle' | 'loading' | 'ready' | 'error'
+  >('idle');
+  const [clickedRealSrtm, setClickedRealSrtm] = useState<{
+    lat: number;
+    lon: number;
+    elevM: number;
+    slopeDeg: number;
+  } | null>(null);
+  const [openMapMenu, setOpenMapMenu] = useState<
+    'basemap' | 'layers' | 'satellite' | null
+  >(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openMapMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        toolbarRef.current &&
+        !toolbarRef.current.contains(e.target as Node)
+      ) {
+        setOpenMapMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMapMenu(null);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMapMenu]);
+
+  useEffect(() => {
+    setShowPolysOverlay(showHousingPolygons);
+  }, [showHousingPolygons]);
+
+  useEffect(() => {
+    if (!clickPopupOpen && !profilePopupAnchor) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setClickPopupOpen(false);
+        setProfilePopupAnchor(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [clickPopupOpen, profilePopupAnchor]);
+
+  // Fetch real official Paraguay ADM2 boundary from backend (INE / DGEEC geoBoundaries)
+  useEffect(() => {
+    let active = true;
+    setBoundarySourceLabel('Sincronizando límite oficial INE/DGEEC...');
+    fetch(
+      apiUrl(
+        `/api/geo/district?name=${encodeURIComponent(district.name)}&alt=${encodeURIComponent(district.gaulAdm2)}&lat=${district.lat}&lon=${district.lon}`
+      )
+    )
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP error'))))
+      .then((data: RealDistrictGeoResponse) => {
+        if (!active) return;
+        setRealDistrictFeature(data.feature);
+        setBoundarySourceLabel(data.source);
+      })
+      .catch(() => {
+        if (!active) return;
+        setRealDistrictFeature(null);
+        setBoundarySourceLabel('Contorno referencial local');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [district.id, district.name, district.gaulAdm2, district.lat, district.lon]);
+
+  // Reset inspected point on district switch
+  useEffect(() => {
+    if (district.id === 'asuncion') {
+      setSelectedPoint({
+        lat: ASUNCION_LANDMARKS[0].lat,
+        lon: ASUNCION_LANDMARKS[0].lon,
+        label: ASUNCION_LANDMARKS[0].name,
+      });
+    } else {
+      setSelectedPoint({
+        lat: district.lat,
+        lon: district.lon,
+        label: `Centro de ${district.name}`,
+      });
+    }
+    setProfileLatOffsetKm(0);
+    setHoverPoint(null);
+    setClickPopupOpen(false);
+    setProfilePopupAnchor(null);
+    setClickedRealSrtm(null);
+    buildingsMapRef.current.clear();
+    queriedBuildingBoxesRef.current.clear();
+    setRealBuildings([]);
+    setImportedBuildings([]);
+    setImportedFileLabel(null);
+    setImportError(null);
+    setBuildingsStatus('idle');
+  }, [district.id, district.lat, district.lon, district.name]);
+
+  const isGaul = aoiMode === 'fao-gaul-buffer';
+  const mapCenterLat = isGaul ? district.lat : centerLat;
+  const mapCenterLon = isGaul ? district.lon : centerLon;
+
+  const fallbackPolygon = useMemo(
+    () => getDistrictBoundaryPolygon(district),
+    [district]
+  );
+
+  const housingPolys2026 = useMemo(
+    () => getDistrictHousingPolygons2026(district),
+    [district]
+  );
+
+  // Compute buffer polygon (using real Turf geodesic buffer when official GeoJSON is loaded)
+  const bufferGeoFeature = useMemo<Feature<Polygon | MultiPolygon> | null>(() => {
+    try {
+      if (isGaul) {
+        if (radiusKm <= 0.05 || !realDistrictFeature) return null;
+        return buffer(realDistrictFeature, radiusKm, {
+          units: 'kilometers',
+          steps: 12,
+        }) as Feature<Polygon | MultiPolygon>;
+      }
+      const pt: Feature = {
+        type: 'Feature',
+        properties: {},
+        geometry: {type: 'Point', coordinates: [centerLon, centerLat]},
+      };
+      return buffer(pt, Math.max(1, radiusKm), {
+        units: 'kilometers',
+        steps: 12,
+      }) as Feature<Polygon | MultiPolygon>;
+    } catch {
+      return null;
+    }
+  }, [isGaul, radiusKm, realDistrictFeature, centerLat, centerLon]);
+
+  // Active bounding box in [west, south, east, north]
+  const activeBbox = useMemo<[number, number, number, number]>(() => {
+    try {
+      if (isGaul && realDistrictFeature) {
+        return bbox(bufferGeoFeature ?? realDistrictFeature) as [
+          number,
+          number,
+          number,
+          number,
+        ];
+      }
+      if (!isGaul && bufferGeoFeature) {
+        return bbox(bufferGeoFeature) as [
+          number,
+          number,
+          number,
+          number,
+        ];
+      }
+    } catch {
+      // Fallback below
+    }
+    const baseR = Math.max(5, Math.sqrt(district.approxAreaKm2 / Math.PI) * 1.25);
+    const halfKm = isGaul ? baseR + radiusKm + 1.5 : Math.max(3, radiusKm * 1.15);
+    const sw = offsetKmToLatLon(-halfKm, -halfKm, mapCenterLat, mapCenterLon);
+    const ne = offsetKmToLatLon(halfKm, halfKm, mapCenterLat, mapCenterLon);
+    return [sw.lon, sw.lat, ne.lon, ne.lat];
+  }, [
+    isGaul,
+    realDistrictFeature,
+    bufferGeoFeature,
+    district.approxAreaKm2,
+    radiusKm,
+    mapCenterLat,
+    mapCenterLon,
+  ]);
+
+  const isPointInActiveAoi = useCallback(
+    (lat: number, lon: number): boolean => {
+      if (isGaul) {
+        const targetGeo =
+          radiusKm > 0.05 && bufferGeoFeature
+            ? bufferGeoFeature
+            : realDistrictFeature;
+        if (targetGeo) {
+          return booleanPointInPolygon([lon, lat], targetGeo);
+        }
+        if (radiusKm > 0.05) {
+          return (
+            isInsidePolygon(lat, lon, fallbackPolygon) ||
+            distanceToPolygonKm(lat, lon, fallbackPolygon) <= radiusKm
+          );
+        }
+        return isInsidePolygon(lat, lon, fallbackPolygon);
+      }
+      const dKm = distance([lon, lat], [centerLon, centerLat], {
+        units: 'kilometers',
+      });
+      return dKm <= Math.max(1, radiusKm);
+    },
+    [
+      isGaul,
+      radiusKm,
+      bufferGeoFeature,
+      realDistrictFeature,
+      fallbackPolygon,
+      centerLat,
+      centerLon,
+    ]
+  );
+
+  // Canonical 5 km buffer around selected district for stable zonal area metrics
+  const buffer5kmGeoFeature = useMemo<Feature<Polygon | MultiPolygon> | null>(() => {
+    try {
+      if (realDistrictFeature) {
+        return buffer(realDistrictFeature, 5.0, {
+          units: 'kilometers',
+          steps: 12,
+        }) as Feature<Polygon | MultiPolygon>;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [realDistrictFeature]);
+
+  const districtBbox = useMemo<[number, number, number, number]>(() => {
+    try {
+      if (realDistrictFeature) {
+        return bbox(realDistrictFeature) as [number, number, number, number];
+      }
+    } catch {
+      // Fallback below
+    }
+    const baseR = Math.max(5, Math.sqrt(district.approxAreaKm2 / Math.PI) * 1.25);
+    const sw = offsetKmToLatLon(-baseR, -baseR, district.lat, district.lon);
+    const ne = offsetKmToLatLon(baseR, baseR, district.lat, district.lon);
+    return [sw.lon, sw.lat, ne.lon, ne.lat];
+  }, [realDistrictFeature, district.approxAreaKm2, district.lat, district.lon]);
+
+  const buffer5kmBbox = useMemo<[number, number, number, number]>(() => {
+    try {
+      if (buffer5kmGeoFeature) {
+        return bbox(buffer5kmGeoFeature) as [number, number, number, number];
+      }
+    } catch {
+      // Fallback below
+    }
+    const [dw, ds, de, dn] = districtBbox;
+    const dLat5 = 5.5 / 110.574;
+    const dLon5 = 5.5 / (111.32 * Math.cos((district.lat * Math.PI) / 180));
+    return [dw - dLon5, ds - dLat5, de + dLon5, dn + dLat5];
+  }, [buffer5kmGeoFeature, districtBbox, district.lat]);
+
+  const classifySpatialZone = useCallback(
+    (lat: number, lon: number): 0 | 1 | 2 => {
+      const [bw, bs, be, bn] = buffer5kmBbox;
+      if (lon < bw || lon > be || lat < bs || lat > bn) return 0;
+
+      if (realDistrictFeature) {
+        const [dw, ds, de, dn] = districtBbox;
+        if (
+          lon >= dw &&
+          lon <= de &&
+          lat >= ds &&
+          lat <= dn &&
+          booleanPointInPolygon([lon, lat], realDistrictFeature)
+        ) {
+          return 1;
+        }
+        if (
+          buffer5kmGeoFeature &&
+          booleanPointInPolygon([lon, lat], buffer5kmGeoFeature)
+        ) {
+          return 2;
+        }
+        return 0;
+      }
+
+      if (isInsidePolygon(lat, lon, fallbackPolygon)) return 1;
+      if (distanceToPolygonKm(lat, lon, fallbackPolygon) <= 5.0) return 2;
+      return 0;
+    },
+    [
+      buffer5kmBbox,
+      districtBbox,
+      realDistrictFeature,
+      buffer5kmGeoFeature,
+      fallbackPolygon,
+    ]
+  );
+
+  const sentinelSpatialMask = useMemo<SentinelSpatialMask>(
+    () => ({
+      key: `${district.id}:${realDistrictFeature ? 'geo' : 'fb'}:${
+        aoiDemReadyKey === district.id ? 'dem' : 'nodem'
+      }:${riverBaselineM.toFixed(2)}`,
+      boundaryKey: `${district.id}:${realDistrictFeature ? 'geo' : 'fb'}`,
+      buffer5kmBbox,
+      classifyPoint: classifySpatialZone,
+      isGentleSlope: (lat: number, lon: number) => {
+        const s = sampleCachedTerrariumElevation(lat, lon, 12);
+        return !s || s.slopeDeg <= 8.0;
+      },
+      sampleSrtm: (lat: number, lon: number) =>
+        sampleCachedTerrariumElevation(lat, lon, 12),
+      maxRiverSurgeElevM: Math.max(
+        district.riverBaselineM + 10.0,
+        riverBaselineM + 8.0
+      ),
+    }),
+    [
+      district.id,
+      district.riverBaselineM,
+      realDistrictFeature,
+      aoiDemReadyKey,
+      riverBaselineM,
+      buffer5kmBbox,
+      classifySpatialZone,
+    ]
+  );
+
+  // Unified DEM spatial grid & 8-connected hydraulic BFS flood connectivity engine
+  const demZoneMask = useMemo(
+    () => buildDemZoneMask(buffer5kmBbox, classifySpatialZone, 128),
+    [buffer5kmBbox, classifySpatialZone]
+  );
+
+  const demSpatialGrid = useMemo(() => {
+    void realTerrariumTick;
+    return hydrateDemSpatialGrid(demZoneMask, 12);
+  }, [demZoneMask, realTerrariumTick]);
+
+  const normalChannelLevelM = district.riverBaselineM + 1.5;
+
+  const bfsTargetWaterM = useMemo(() => {
+    const dmhLevel = liveHydro?.dmhEstimatedWaterMsnm;
+    const dmhPlausibleForDistrict =
+      typeof dmhLevel === 'number' &&
+      Number.isFinite(dmhLevel) &&
+      dmhLevel >= district.minElevM - 1.0 &&
+      Math.abs(dmhLevel - district.riverBaselineM) <= 18.0;
+
+    if (riverBaselineM > district.riverBaselineM + 0.5) {
+      return riverBaselineM;
+    }
+    if (dmhPlausibleForDistrict) {
+      return dmhLevel!;
+    }
+    return district.riverBaselineM + 6.0;
+  }, [
+    liveHydro?.dmhEstimatedWaterMsnm,
+    district.minElevM,
+    district.riverBaselineM,
+    riverBaselineM,
+  ]);
+
+  const bfsExtraSeeds = useMemo(() => {
+    const seeds = [{lat: district.lat, lon: district.lon}];
+    if (district.id === 'asuncion') {
+      seeds.push(
+        {lat: -25.276, lon: -57.648},
+        {lat: -25.318, lon: -57.658},
+        {lat: -25.252, lon: -57.612}
+      );
+    }
+    return seeds;
+  }, [district.id, district.lat, district.lon]);
+
+  const bfsFloodResult = useMemo<HydraulicFloodBfsResult>(
+    () =>
+      runHydraulicFloodBfs(
+        demSpatialGrid,
+        bfsTargetWaterM,
+        normalChannelLevelM,
+        bfsExtraSeeds
+      ),
+    [demSpatialGrid, bfsTargetWaterM, normalChannelLevelM, bfsExtraSeeds]
+  );
+
+  // Preload zoom-12 Terrarium SRTM tiles for district + 5 km buffer & active AOI
+  useEffect(() => {
+    let alive = true;
+    const [west, south, east, north] = activeBbox;
+    const [bw, bs, be, bn] = buffer5kmBbox;
+    const unionSouth = Math.min(south, bs);
+    const unionNorth = Math.max(north, bn);
+    const unionWest = Math.min(west, bw);
+    const unionEast = Math.max(east, be);
+    const citySouth = Math.max(unionSouth, district.lat - 0.14);
+    const cityNorth = Math.min(unionNorth, district.lat + 0.14);
+    const cityWest = Math.max(unionWest, district.lon - 0.14);
+    const cityEast = Math.min(unionEast, district.lon + 0.14);
+    Promise.all([
+      prefetchTerrariumBounds(citySouth, cityNorth, cityWest, cityEast, 12),
+      prefetchTerrariumBounds(unionSouth, unionNorth, unionWest, unionEast, 12),
+    ]).then(([c1, c2]) => {
+      if (!alive) return;
+      if (c1 + c2 > 0) {
+        scheduleTerrariumTick();
+      }
+      setAoiDemReadyKey(district.id);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeBbox, buffer5kmBbox, district.id, district.lat, district.lon, scheduleTerrariumTick]);
+
+  // Initialize Leaflet map once
+  useEffect(() => {
+    if (!mapContainerRef.current || leafletMapRef.current) return;
+
+    const map = L.map(mapContainerRef.current, {
+      center: [mapCenterLat, mapCenterLon],
+      zoom: 12,
+      zoomControl: true,
+      attributionControl: true,
+    });
+
+    const baseCfg = BASEMAP_SOURCES[basemap];
+    const baseLayer = L.tileLayer(baseCfg.url, {
+      attribution: baseCfg.attribution,
+      maxZoom: baseCfg.maxZoom,
+    }).addTo(map);
+
+    const terrariumLayer = new TerrariumOverlayLayer(
+      {
+        renderMode,
+        riverBaselineM,
+        districtDatumM: district.riverBaselineM,
+        contourIntervalM,
+        showHillshade,
+        showContours,
+        highlightSafeZones,
+        useConnectedBfs,
+        bfsResult: null,
+        minElevM: district.minElevM,
+        maxElevM: district.maxElevM,
+      },
+      {
+        opacity: overlayOpacity,
+        maxNativeZoom: 13,
+        maxZoom: 18,
+        minZoom: 5,
+        zIndex: 250,
+      },
+      () => scheduleTerrariumTick()
+    ).addTo(map);
+
+    const sentinelWaterLayer = new SentinelWaterOverlayLayer(
+      {
+        enabled: showSatelliteWater,
+        viewMode: satWaterMode,
+        sensorMode: satSensorMode,
+        s2Index: activeS2Index,
+        s1Method: activeS1Method,
+        mndwiThreshold: activeMndwiThreshold,
+        sarDbThreshold: activeSarDbThreshold,
+        sdwiThreshold: activeSdwiThreshold,
+        otsuBiasDb: activeOtsuBiasDb,
+        novItems: s2Scenes?.baselineItems ?? s2Scenes?.novemberItems ?? [],
+        curItems: s2Scenes?.currentItems ?? [],
+        fallbackCurItems: s2Scenes?.fallbackClearCurItems ?? [],
+        s1BaseItems: s2Scenes?.s1BaselineItems ?? [],
+        s1CurItems: s2Scenes?.s1CurrentItems ?? [],
+        jrcItems: s2Scenes?.jrcItems ?? [],
+        showSarBackdrop: satSensorMode !== 's2-mndwi' && showSarBackdrop,
+        spatialMask: sentinelSpatialMask,
+      },
+      {
+        opacity: 0.88,
+        zIndex: 310,
+        keepBuffer: 4,
+      },
+      (metrics) => setSatMetrics(metrics)
+    ).addTo(map);
+
+    const vectorGroup = L.layerGroup().addTo(map);
+    const buildingsRenderer = L.canvas({padding: 0.35});
+    const buildingsGroup = L.layerGroup().addTo(map);
+    const markerGroup = L.layerGroup().addTo(map);
+    const sheltersGroup = L.layerGroup().addTo(map);
+    const selectionGroup = L.layerGroup().addTo(map);
+
+    leafletMapRef.current = map;
+    basemapLayerRef.current = baseLayer;
+    terrariumLayerRef.current = terrariumLayer;
+    sentinelWaterLayerRef.current = sentinelWaterLayer;
+    vectorGroupRef.current = vectorGroup;
+    buildingsRendererRef.current = buildingsRenderer;
+    buildingsGroupRef.current = buildingsGroup;
+    markerLayerRef.current = markerGroup;
+    sheltersLayerRef.current = sheltersGroup;
+    selectionLayerRef.current = selectionGroup;
+
+    const resizeObs = new ResizeObserver(() => {
+      map.invalidateSize({animate: false});
+    });
+    resizeObs.observe(mapContainerRef.current);
+
+    return () => {
+      resizeObs.disconnect();
+      map.remove();
+      leafletMapRef.current = null;
+      basemapLayerRef.current = null;
+      terrariumLayerRef.current = null;
+      sentinelWaterLayerRef.current = null;
+      vectorGroupRef.current = null;
+      buildingsRendererRef.current = null;
+      buildingsGroupRef.current = null;
+      markerLayerRef.current = null;
+      sheltersLayerRef.current = null;
+      selectionLayerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Switch basemap tiles cleanly
+  useEffect(() => {
+    const map = leafletMapRef.current;
+    if (!map) return;
+    if (basemapLayerRef.current) {
+      map.removeLayer(basemapLayerRef.current);
+    }
+    const cfg = BASEMAP_SOURCES[basemap];
+    const nextLayer = L.tileLayer(cfg.url, {
+      attribution: cfg.attribution,
+      maxZoom: cfg.maxZoom,
+      zIndex: 100,
+    }).addTo(map);
+    nextLayer.bringToBack();
+    basemapLayerRef.current = nextLayer;
+  }, [basemap]);
+
+  // Render imported shelters overlay on main map
+  useEffect(() => {
+    const group = sheltersLayerRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!showSheltersOverlay || shelters.length === 0) return;
+
+    for (const s of shelters) {
+      if (s.lat === null || s.lon === null) continue;
+      const color =
+        s.zoneStatus === 'segura'
+          ? '#059669'
+          : s.zoneStatus === 'riesgosa'
+            ? '#d97706'
+            : '#dc2626';
+
+      const marker = L.circleMarker([s.lat, s.lon], {
+        radius: 7,
+        color: '#ffffff',
+        weight: 2,
+        fillColor: color,
+        fillOpacity: 0.95,
+      });
+
+      marker.bindPopup(`
+        <div class="map-popup-root" style="min-width: 190px;">
+          <div class="map-popup-title">${s.name.replace(/</g, '&lt;')}</div>
+          <div style="display:inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 4px; background: ${color}; color: #fff; font-size: 11px; font-weight: 600;">
+            ${s.zoneLabel}
+          </div>
+          <div class="map-popup-meta" style="margin-top: 4px;">
+            Cota: ${s.elevM !== null ? `${s.elevM.toFixed(1)} m` : 'S/D'} (${s.heightAboveRiverM !== null ? `${s.heightAboveRiverM >= 0 ? '+' : ''}${s.heightAboveRiverM.toFixed(1)} m s/río` : 'S/D'})
+          </div>
+          ${s.capacityPeople !== null ? `<div class="map-popup-meta">Capacidad: ${s.capacityPeople.toLocaleString('es-PY')} pers.</div>` : ''}
+        </div>
+      `);
+      marker.addTo(group);
+    }
+  }, [shelters, showSheltersOverlay]);
+
+  // Update Terrarium SRTM / Flood-Risk raster overlay styling & opacity
+  useEffect(() => {
+    const layer = terrariumLayerRef.current;
+    if (!layer) return;
+    layer.setOpacity(overlayOpacity);
+    layer.updateConfig({
+      renderMode,
+      riverBaselineM,
+      districtDatumM: district.riverBaselineM,
+      contourIntervalM,
+      showHillshade,
+      showContours,
+      highlightSafeZones,
+      useConnectedBfs,
+      bfsResult: bfsFloodResult,
+      minElevM: district.minElevM,
+      maxElevM: district.maxElevM,
+    });
+  }, [
+    overlayOpacity,
+    renderMode,
+    riverBaselineM,
+    district.riverBaselineM,
+    contourIntervalM,
+    showHillshade,
+    showContours,
+    highlightSafeZones,
+    useConnectedBfs,
+    bfsFloodResult,
+    district.minElevM,
+    district.maxElevM,
+  ]);
+
+  // Fetch Copernicus Sentinel-2 L2A & Sentinel-1 RTC scenes for active district
+  useEffect(() => {
+    if (!showSatelliteWater) return;
+    let active = true;
+    setS2ScenesLoading(true);
+    fetch(
+      apiUrl(`/api/geo/s2-scenes?lat=${mapCenterLat.toFixed(3)}&lon=${mapCenterLon.toFixed(3)}`)
+    )
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP error'))))
+      .then((data: S2WaterScenesResponse) => {
+        if (!active) return;
+        setS2Scenes(data);
+      })
+      .catch(() => {
+        if (!active) return;
+        setS2Scenes(null);
+      })
+      .finally(() => {
+        if (active) setS2ScenesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showSatelliteWater, mapCenterLat, mapCenterLon]);
+
+  // Update Sentinel-1 / Sentinel-2 + JRC GSW water comparison layer
+  useEffect(() => {
+    const layer = sentinelWaterLayerRef.current;
+    if (!layer) return;
+    layer.updateConfig({
+      enabled: showSatelliteWater,
+      viewMode: satWaterMode,
+      sensorMode: satSensorMode,
+      s2Index: activeS2Index,
+      s1Method: activeS1Method,
+      mndwiThreshold: activeMndwiThreshold,
+      sarDbThreshold: activeSarDbThreshold,
+      sdwiThreshold: activeSdwiThreshold,
+      otsuBiasDb: activeOtsuBiasDb,
+      novItems: s2Scenes?.baselineItems ?? s2Scenes?.novemberItems ?? [],
+      curItems: s2Scenes?.currentItems ?? [],
+      fallbackCurItems: s2Scenes?.fallbackClearCurItems ?? [],
+      s1BaseItems: s2Scenes?.s1BaselineItems ?? [],
+      s1CurItems: s2Scenes?.s1CurrentItems ?? [],
+      jrcItems: s2Scenes?.jrcItems ?? [],
+      showSarBackdrop: satSensorMode !== 's2-mndwi' && showSarBackdrop,
+      spatialMask: sentinelSpatialMask,
+    });
+  }, [
+    showSatelliteWater,
+    satWaterMode,
+    satSensorMode,
+    activeS2Index,
+    activeS1Method,
+    showSarBackdrop,
+    activeMndwiThreshold,
+    activeSarDbThreshold,
+    activeSdwiThreshold,
+    activeOtsuBiasDb,
+    s2Scenes,
+    sentinelSpatialMask,
+  ]);
+
+  // Emit satellite telemetry snapshot up for header CSV export
+  useEffect(() => {
+    if (!onSatelliteTelemetryChange) return;
+    const s2IdxTag = activeS2Index.toUpperCase();
+    const s1Tag =
+      activeS1Method === 'sdwi-log'
+        ? 'SDWI log'
+        : activeS1Method === 'vv-otsu'
+          ? 'VV Otsu'
+          : 'VV/VH';
+    const sensorLabel =
+      satSensorMode === 's2-mndwi'
+        ? `Sentinel-2 L2A (${s2IdxTag} + QA SCL) + JRC GSW`
+        : satSensorMode === 's1-sar'
+          ? `Sentinel-1 RTC (SAR ${s1Tag}) + JRC GSW + NASA SRTM`
+          : `Fusión Sentinel-1 (${s1Tag}) + Sentinel-2 (${s2IdxTag}) + JRC GSW`;
+    const baseItems = s2Scenes?.baselineItems ?? s2Scenes?.novemberItems ?? [];
+    const curItems = s2Scenes?.currentItems ?? [];
+    const s1Base = s2Scenes?.s1BaselineItems ?? [];
+    const s1Cur = s2Scenes?.s1CurrentItems ?? [];
+    onSatelliteTelemetryChange({
+      sensorMode: satSensorMode,
+      s2Index: activeS2Index,
+      s1Method: activeS1Method,
+      otsuThresholdDb: satMetrics?.otsuThresholdDb ?? null,
+      sensorLabel,
+      sourceLabel:
+        s2Scenes?.source ??
+        'Copernicus Sentinel-1 RTC (VV/VH/SDWI), Sentinel-2 L2A & JRC GSW',
+      baselineWindowLabel:
+        s2Scenes?.baselineWindowLabel ?? 'Últimos 12 meses (-12m)',
+      baselineSceneIds: baseItems.map((i) => i.id),
+      baselineDate: s2Scenes?.baselineDate ?? s2Scenes?.novemberDate ?? null,
+      baselineCloudPct:
+        s2Scenes?.baselineCloudPct ?? s2Scenes?.novemberCloudPct ?? null,
+      currentSceneIds: curItems.map((i) => i.id),
+      currentDate: s2Scenes?.currentDate ?? null,
+      currentCloudPct: s2Scenes?.currentCloudPct ?? null,
+      s1BaselineSceneIds: s1Base.map((i) => i.id),
+      s1BaselineDate: s2Scenes?.s1BaselineDate ?? null,
+      s1CurrentSceneIds: s1Cur.map((i) => i.id),
+      s1CurrentDate: s2Scenes?.s1CurrentDate ?? null,
+      mndwiThreshold: activeMndwiThreshold,
+      sarDbThreshold: activeSarDbThreshold,
+      baseValidPct: satMetrics?.baseValidPct ?? null,
+      curValidPct: satMetrics?.curValidPct ?? null,
+      comparablePct: satMetrics?.comparablePct ?? null,
+      lowCoverageWarning: satMetrics?.lowCoverageWarning ?? false,
+      baseWaterKm2: satMetrics?.baseWaterKm2 ?? null,
+      curWaterKm2: satMetrics?.curWaterKm2 ?? null,
+      newExpansionKm2: satMetrics?.newExpansionKm2 ?? null,
+      deltaAreaKm2: satMetrics?.deltaAreaKm2 ?? null,
+      deltaAreaPct: satMetrics?.deltaAreaPct ?? null,
+    });
+  }, [
+    onSatelliteTelemetryChange,
+    satSensorMode,
+    activeS2Index,
+    activeS1Method,
+    s2Scenes,
+    activeMndwiThreshold,
+    activeSarDbThreshold,
+    satMetrics,
+  ]);
+
+  // Update vector boundaries, buffer, transect line, and housing polygons
+  useEffect(() => {
+    const map = leafletMapRef.current;
+    const vectorGroup = vectorGroupRef.current;
+    if (!map || !vectorGroup) return;
+
+    vectorGroup.clearLayers();
+
+    if (isGaul) {
+      if (realDistrictFeature) {
+        L.geoJSON(realDistrictFeature, {
+          style: {
+            color: '#0284c7',
+            weight: 2.5,
+            opacity: 0.95,
+            fillColor: '#0ea5e9',
+            fillOpacity: 0.04,
+          },
+        }).addTo(vectorGroup);
+      } else {
+        const latLngs = fallbackPolygon.map(
+          (p) => [p.lat, p.lon] as [number, number]
+        );
+        L.polygon(latLngs, {
+          color: '#0284c7',
+          weight: 2,
+          dashArray: '4 4',
+          fillOpacity: 0.04,
+        }).addTo(vectorGroup);
+      }
+    }
+
+    if (bufferGeoFeature) {
+      L.geoJSON(bufferGeoFeature, {
+        style: {
+          color: '#0f172a',
+          weight: 2,
+          dashArray: '6 4',
+          fill: false,
+        },
+      }).addTo(vectorGroup);
+    }
+
+    // West-to-East cross-section reference line across active bounds
+    const [west, south, east, north] = activeBbox;
+    const midLat = (south + north) / 2;
+    const transectLat = midLat + profileLatOffsetKm / 110.78;
+    L.polyline(
+      [
+        [transectLat, west],
+        [transectLat, east],
+      ],
+      {
+        color: '#0f172a',
+        weight: 1.5,
+        dashArray: '5 4',
+        opacity: 0.7,
+      }
+    ).addTo(vectorGroup);
+  }, [
+    isGaul,
+    realDistrictFeature,
+    fallbackPolygon,
+    bufferGeoFeature,
+    activeBbox,
+    profileLatOffsetKm,
+  ]);
+
+  // Fetch real OSM building footprints for current map viewport / district core
+  const fetchBoxBuildings = useCallback(
+    async (
+      qSouth: number,
+      qWest: number,
+      qNorth: number,
+      qEast: number
+    ) => {
+      const boxKey = `${district.id}:${qSouth},${qWest},${qNorth},${qEast}`;
+      if (queriedBuildingBoxesRef.current.has(boxKey)) {
+        if (buildingsMapRef.current.size > 0) setBuildingsStatus('ready');
+        return;
+      }
+
+      const resp = await fetch(
+        apiUrl(`/api/geo/buildings?south=${qSouth}&west=${qWest}&north=${qNorth}&east=${qEast}`)
+      );
+      if (!resp.ok) throw new Error('HTTP error');
+      const data = (await resp.json()) as BuildingsApiResponse;
+      queriedBuildingBoxesRef.current.add(boxKey);
+
+      const store = buildingsMapRef.current;
+      for (const b of data.buildings) {
+        if (store.has(b.id)) {
+          store.delete(b.id);
+        } else if (store.size >= 9000) {
+          const oldest = store.keys().next().value;
+          if (oldest) store.delete(oldest);
+        }
+        store.set(b.id, b);
+      }
+    },
+    [district.id]
+  );
+
+  const fetchBuildingsForViewport = useCallback(
+    async (isInitialDistrictLoad = false) => {
+      if (!showPolysOverlay || importedBuildings.length > 0) return;
+      const map = leafletMapRef.current;
+
+      let south: number;
+      let west: number;
+      let north: number;
+      let east: number;
+
+      if (map) {
+        const b = map.getBounds();
+        south = b.getSouth();
+        west = b.getWest();
+        north = b.getNorth();
+        east = b.getEast();
+      } else {
+        const [w, s, e, n] = activeBbox;
+        south = s;
+        west = w;
+        north = n;
+        east = e;
+      }
+
+      // Clamp to max ~0.07° around center; when zoomed out across a huge district (e.g. Concepción),
+      // anchor the initial/wide query on the main city (district.lat/lon) instead of empty rural midpoints.
+      const wideSpan = north - south > 0.22 || east - west > 0.22;
+      const midLat = isInitialDistrictLoad || wideSpan ? district.lat : (south + north) / 2;
+      const midLon = isInitialDistrictLoad || wideSpan ? district.lon : (west + east) / 2;
+      const halfLat = Math.min(0.035, Math.max(0.012, (north - south) / 2));
+      const halfLon = Math.min(0.035, Math.max(0.012, (east - west) / 2));
+      const qSouth = Number((midLat - halfLat).toFixed(3));
+      const qNorth = Number((midLat + halfLat).toFixed(3));
+      const qWest = Number((midLon - halfLon).toFixed(3));
+      const qEast = Number((midLon + halfLon).toFixed(3));
+
+      setBuildingsStatus('loading');
+      try {
+        if (isInitialDistrictLoad && district.id === 'asuncion') {
+          // Load all 3 riverside flood-risk sectors in parallel on initial Asunción view
+          await Promise.allSettled([
+            fetchBoxBuildings(-25.292, -57.642, -25.258, -57.606), // Chacarita / Centro
+            fetchBoxBuildings(-25.335, -57.665, -25.298, -57.630), // Bañado Sur / Tacumbú
+            fetchBoxBuildings(-25.272, -57.620, -25.242, -57.584), // Bañado Norte / Tablada
+          ]);
+        } else {
+          await fetchBoxBuildings(qSouth, qWest, qNorth, qEast);
+        }
+
+        setRealBuildings(Array.from(buildingsMapRef.current.values()));
+        setBuildingsStatus('ready');
+        void prefetchTerrariumBounds(qSouth, qNorth, qWest, qEast, 12).then(
+          (loaded) => {
+            if (loaded > 0) scheduleTerrariumTick();
+          }
+        );
+      } catch {
+        if (buildingsMapRef.current.size === 0) {
+          setBuildingsStatus('error');
+        } else {
+          setBuildingsStatus('ready');
+        }
+      }
+    },
+    [
+      showPolysOverlay,
+      importedBuildings.length,
+      activeBbox,
+      district.id,
+      district.lat,
+      district.lon,
+      fetchBoxBuildings,
+      scheduleTerrariumTick,
+    ]
+  );
+
+  // Trigger initial & viewport-pan building footprint loading + Terrarium DEM prefetch
+  useEffect(() => {
+    const map = leafletMapRef.current;
+    const initialTimer = showPolysOverlay
+      ? setTimeout(() => {
+          void fetchBuildingsForViewport(true);
+        }, 350)
+      : null;
+
+    if (!map) {
+      return () => {
+        if (initialTimer) clearTimeout(initialTimer);
+      };
+    }
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const onMoveEnd = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        const b = map.getBounds();
+        void prefetchTerrariumBounds(
+          b.getSouth(),
+          b.getNorth(),
+          b.getWest(),
+          b.getEast(),
+          12
+        ).then((loaded) => {
+          if (loaded > 0) scheduleTerrariumTick();
+        });
+        if (showPolysOverlay) {
+          void fetchBuildingsForViewport(false);
+        }
+      }, 420);
+    };
+
+    map.on('moveend', onMoveEnd);
+    return () => {
+      if (initialTimer) clearTimeout(initialTimer);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      map.off('moveend', onMoveEnd);
+    };
+  }, [showPolysOverlay, fetchBuildingsForViewport, scheduleTerrariumTick]);
+
+  const handleOpenBuildingsUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const fileList = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (fileList.length === 0) return;
+
+    setImportError(null);
+    setImportProgressLabel(null);
+
+    try {
+      const shpFile = fileList.find((f) =>
+        f.name.toLowerCase().endsWith('.shp')
+      );
+      const prjFile = fileList.find((f) =>
+        f.name.toLowerCase().endsWith('.prj')
+      );
+      const textFile =
+        fileList.find((f) => {
+          const lower = f.name.toLowerCase();
+          return (
+            lower.endsWith('.geojson') ||
+            lower.endsWith('.json') ||
+            lower.endsWith('.csv')
+          );
+        }) ?? (!shpFile ? fileList[0] : undefined);
+
+      let parsed;
+      let labelName = '';
+      const strictBbox: [number, number, number, number] = [
+        activeBbox[0],
+        activeBbox[1],
+        activeBbox[2],
+        activeBbox[3],
+      ];
+
+      if (shpFile) {
+        labelName = shpFile.name;
+        setImportProgressLabel(`Filtrando ${district.name} (0%)...`);
+        const prjText = prjFile ? await prjFile.text() : undefined;
+        parsed = await parseShapefileBuildings(shpFile, {
+          bboxFilter: strictBbox,
+          polygonContains: isPointInActiveAoi,
+          prjText,
+          maxCount: 40000,
+          onProgress: (pct) => {
+            setImportProgressLabel(`Filtrando ${district.name} (${pct}%)...`);
+          },
+        });
+      } else if (textFile) {
+        labelName = textFile.name;
+        if (textFile.size > 120 * 1024 * 1024) {
+          setImportError(
+            'El archivo supera 120 MB en texto. Selecciona el .shp directamente (sin .dbf) o recórtalo al distrito en QGIS/GEE.'
+          );
+          return;
+        }
+        const text = await textFile.text();
+        parsed = parseOpenBuildingsFile(
+          textFile.name,
+          text,
+          40000,
+          strictBbox,
+          isPointInActiveAoi
+        );
+      } else {
+        setImportError(
+          'Selecciona el archivo .shp (opcionalmente junto con .prj), o un recorte .geojson / .csv.'
+        );
+        return;
+      }
+
+      if (!parsed || parsed.length === 0) {
+        setImportError(
+          `No se encontraron polígonos dentro de ${district.name} en el archivo seleccionado.`
+        );
+        return;
+      }
+
+      setImportedBuildings(parsed);
+      setImportedFileLabel(labelName);
+      setShowPolysOverlay(true);
+
+      // Prefetch Terrarium DEM across imported footprints
+      let s = 90;
+      let n = -90;
+      let w = 180;
+      let eastB = -180;
+      const stride = Math.max(1, Math.floor(parsed.length / 400));
+      for (let i = 0; i < parsed.length; i += stride) {
+        const pt = parsed[i];
+        if (pt.centerLat < s) s = pt.centerLat;
+        if (pt.centerLat > n) n = pt.centerLat;
+        if (pt.centerLon < w) w = pt.centerLon;
+        if (pt.centerLon > eastB) eastB = pt.centerLon;
+      }
+      if (s < n && w < eastB) {
+        const map = leafletMapRef.current;
+        map?.fitBounds(
+          [
+            [s, w],
+            [n, eastB],
+          ],
+          {padding: [20, 20], maxZoom: 14}
+        );
+        void prefetchTerrariumBounds(s, n, w, eastB, 12).then((loaded) => {
+          if (loaded > 0) scheduleTerrariumTick();
+        });
+      }
+    } catch (err) {
+      setImportError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo leer el archivo. Formatos compatibles: .shp, .geojson o .csv.'
+      );
+    } finally {
+      setImportProgressLabel(null);
+    }
+  };
+
+  // Evaluate each real building against real Terrarium SRTM elevation & current riverBaselineM
+  const evaluatedBuildings = useMemo(() => {
+    const rawList =
+      importedBuildings.length > 0
+        ? importedBuildings
+        : realBuildings.length > 0
+          ? realBuildings
+          : buildingsStatus === 'error'
+            ? housingPolys2026
+            : [];
+
+    const sourceList = rawList.filter((b) =>
+      isPointInActiveAoi(b.centerLat, b.centerLon)
+    );
+
+    let totalUnits = 0;
+    let atRiskCount = 0;
+    let atRiskUnits = 0;
+    const items = sourceList.map((b) => {
+      totalUnits += b.unitsEstimated;
+      const real = sampleCachedTerrariumElevation(b.centerLat, b.centerLon, 12);
+      const elev = real
+        ? real.elevM
+        : sampleDistrictElevation(b.centerLat, b.centerLon, district);
+      const slope = real
+        ? real.slopeDeg
+        : sampleDistrictSlopeDeg(b.centerLat, b.centerLon, district);
+      const bfsCell = useConnectedBfs
+        ? sampleHydraulicBfsAtLatLon(bfsFloodResult, b.centerLat, b.centerLon)
+        : null;
+      const risk = computeFloodRiskIndex(elev, slope, riverBaselineM, {
+        districtDatumM: district.riverBaselineM,
+        hydraulicallyConnected: bfsCell ? !bfsCell.isIsolatedDepression : null,
+      });
+      if (risk.level === 'Crítico' || risk.level === 'Alto') {
+        atRiskCount++;
+        atRiskUnits += b.unitsEstimated;
+      }
+      return {
+        ...b,
+        riskLevel: risk.level,
+      };
+    });
+
+    return {
+      items,
+      totalCount: items.length,
+      totalUnits,
+      atRiskCount,
+      atRiskUnits,
+      isRealFootprints: importedBuildings.length > 0 || realBuildings.length > 0,
+      isImportedOpenBuildings: importedBuildings.length > 0,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    importedBuildings,
+    realBuildings,
+    buildingsStatus,
+    housingPolys2026,
+    district,
+    riverBaselineM,
+    useConnectedBfs,
+    bfsFloodResult,
+    realTerrariumTick,
+    isPointInActiveAoi,
+  ]);
+
+  const combinedExposure = useMemo(
+    () =>
+      computeCombinedDemographicExposure(
+        ineStats,
+        evaluatedBuildings.totalCount,
+        evaluatedBuildings.totalUnits,
+        evaluatedBuildings.atRiskUnits
+      ),
+    [
+      ineStats,
+      evaluatedBuildings.totalCount,
+      evaluatedBuildings.totalUnits,
+      evaluatedBuildings.atRiskUnits,
+    ]
+  );
+
+  // Render thousands of exact house polygons fast via Leaflet Canvas renderer
+  useEffect(() => {
+    const buildingsGroup = buildingsGroupRef.current;
+    const renderer = buildingsRendererRef.current;
+    if (!buildingsGroup || !renderer) return;
+
+    buildingsGroup.clearLayers();
+    if (!showPolysOverlay) return;
+
+    for (const poly of evaluatedBuildings.items) {
+      let color = '#065f46';
+      let fillColor = '#00c896';
+      let fillOpacity = 0.52;
+      if (poly.riskLevel === 'Crítico') {
+        color = '#7f1d1d';
+        fillColor = '#dc2626';
+        fillOpacity = 0.78;
+      } else if (poly.riskLevel === 'Alto') {
+        color = '#7c2d12';
+        fillColor = '#ea580c';
+        fillOpacity = 0.72;
+      } else if (poly.riskLevel === 'Moderado') {
+        color = '#713f12';
+        fillColor = '#eab308';
+        fillOpacity = 0.62;
+      }
+
+      L.polygon(
+        poly.vertices.map((v) => [v.lat, v.lon] as [number, number]),
+        {
+          renderer,
+          color,
+          weight: 1,
+          fillColor,
+          fillOpacity,
+          interactive: false,
+        }
+      ).addTo(buildingsGroup);
+    }
+  }, [showPolysOverlay, evaluatedBuildings]);
+
+  // Fit map bounds when district / buffer / AOI changes
+  const fitMapToAoi = useCallback(() => {
+    const map = leafletMapRef.current;
+    if (!map) return;
+    const [west, south, east, north] = activeBbox;
+    map.fitBounds(
+      [
+        [south, west],
+        [north, east],
+      ],
+      {padding: [20, 20], maxZoom: 14, animate: true}
+    );
+  }, [activeBbox]);
+
+  useEffect(() => {
+    fitMapToAoi();
+  }, [fitMapToAoi]);
+
+  useEffect(() => {
+    if (!isVisible) return;
+    const timer = setTimeout(() => {
+      leafletMapRef.current?.invalidateSize();
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [isVisible]);
+
+  // Handle inspecting a specific coordinate with real Terrarium elevation
+  const triggerPointInspection = useCallback(
+    async (lat: number, lon: number, label: string, panIfOutside = false) => {
+      const map = leafletMapRef.current;
+      setSelectedPoint({lat, lon, label});
+      setProfilePopupAnchor(null);
+      setClickPopupOpen(true);
+
+      if (map) {
+        if (panIfOutside && !map.getBounds().contains([lat, lon])) {
+          map.panTo([lat, lon], {animate: true});
+        }
+        const pt = map.latLngToContainerPoint([lat, lon]);
+        setPopupPixel({x: pt.x, y: pt.y});
+      }
+
+      const [west, south, east, north] = activeBbox;
+      const midLat = (south + north) / 2;
+      const halfLatKm = ((north - south) / 2) * 110.78;
+      const dyFromCenterKm = (lat - midLat) * 110.78;
+      setProfileLatOffsetKm(
+        Math.max(-halfLatKm * 0.85, Math.min(halfLatKm * 0.85, dyFromCenterKm))
+      );
+
+      const realSample = await sampleRealTerrariumElevation(lat, lon, 12);
+      if (realSample) {
+        setClickedRealSrtm({
+          lat,
+          lon,
+          elevM: realSample.elevM,
+          slopeDeg: realSample.slopeDeg,
+        });
+      }
+    },
+    [activeBbox]
+  );
+
+  // Map mousemove, click, and move/zoom listeners to keep popup pinned over clicked coordinate
+  useEffect(() => {
+    const map = leafletMapRef.current;
+    if (!map) return;
+
+    const onMouseMove = (e: L.LeafletMouseEvent) => {
+      setHoverPoint({
+        lat: e.latlng.lat,
+        lon: e.latlng.lng,
+        label: 'Vista previa de cursor',
+      });
+    };
+
+    const onMouseOut = () => setHoverPoint(null);
+
+    const onClick = (e: L.LeafletMouseEvent) => {
+      void triggerPointInspection(
+        e.latlng.lat,
+        e.latlng.lng,
+        'Punto inspeccionado (clic)'
+      );
+    };
+
+    const syncPopupPosition = () => {
+      if (!clickPopupOpen) return;
+      const pt = map.latLngToContainerPoint([selectedPoint.lat, selectedPoint.lon]);
+      setPopupPixel({x: pt.x, y: pt.y});
+    };
+
+    map.on('mousemove', onMouseMove);
+    map.on('mouseout', onMouseOut);
+    map.on('click', onClick);
+    map.on('move', syncPopupPosition);
+    map.on('zoom', syncPopupPosition);
+
+    return () => {
+      map.off('mousemove', onMouseMove);
+      map.off('mouseout', onMouseOut);
+      map.off('click', onClick);
+      map.off('move', syncPopupPosition);
+      map.off('zoom', syncPopupPosition);
+    };
+  }, [triggerPointInspection, clickPopupOpen, selectedPoint.lat, selectedPoint.lon]);
+
+  // Render Asunción clickable landmark markers
+  useEffect(() => {
+    const markerGroup = markerLayerRef.current;
+    if (!markerGroup) return;
+    markerGroup.clearLayers();
+
+    if (district.id !== 'asuncion') return;
+
+    for (const lm of ASUNCION_LANDMARKS) {
+      const marker = L.circleMarker([lm.lat, lm.lon], {
+        radius: 5.5,
+        color: '#0f172a',
+        weight: 1.5,
+        fillColor: '#ffffff',
+        fillOpacity: 0.95,
+      });
+      marker.bindTooltip(`${lm.name} (${lm.elevationM} m)`, {
+        direction: 'top',
+        offset: [0, -6],
+      });
+      marker.on('click', (ev) => {
+        L.DomEvent.stopPropagation(ev);
+        void triggerPointInspection(lm.lat, lm.lon, lm.name);
+      });
+      marker.addTo(markerGroup);
+    }
+  }, [district.id, triggerPointInspection]);
+
+  // Render active selected crosshair ring on Leaflet
+  useEffect(() => {
+    const selectionGroup = selectionLayerRef.current;
+    if (!selectionGroup) return;
+    selectionGroup.clearLayers();
+
+    L.circle([selectedPoint.lat, selectedPoint.lon], {
+      radius: 450,
+      color: '#0284c7',
+      weight: 1.5,
+      dashArray: '4 3',
+      fillColor: '#0284c7',
+      fillOpacity: 0.14,
+      interactive: false,
+    }).addTo(selectionGroup);
+
+    L.circleMarker([selectedPoint.lat, selectedPoint.lon], {
+      radius: 5,
+      color: '#ffffff',
+      weight: 2,
+      fillColor: '#0284c7',
+      fillOpacity: 1,
+      interactive: false,
+    }).addTo(selectionGroup);
+  }, [selectedPoint]);
+
+  const inspectPoint = useCallback(
+    (pt: InspectedPoint, allowOverride = true) => {
+      const cachedReal = sampleCachedTerrariumElevation(pt.lat, pt.lon, 12);
+      const useAsyncOverride =
+        allowOverride &&
+        clickedRealSrtm &&
+        Math.abs(clickedRealSrtm.lat - pt.lat) < 0.0001 &&
+        Math.abs(clickedRealSrtm.lon - pt.lon) < 0.0001;
+
+      const elev = useAsyncOverride
+        ? clickedRealSrtm.elevM
+        : cachedReal
+          ? cachedReal.elevM
+          : sampleDistrictElevation(pt.lat, pt.lon, district);
+      const slope = useAsyncOverride
+        ? clickedRealSrtm.slopeDeg
+        : cachedReal
+          ? cachedReal.slopeDeg
+          : sampleDistrictSlopeDeg(pt.lat, pt.lon, district);
+      const isRealDem = Boolean(useAsyncOverride || cachedReal);
+
+      const bfsCell = useConnectedBfs
+        ? sampleHydraulicBfsAtLatLon(bfsFloodResult, pt.lat, pt.lon)
+        : null;
+      const zone = getZoneForElevation(elev, riverBaselineM);
+      const risk = computeFloodRiskIndex(elev, slope, riverBaselineM, {
+        districtDatumM: district.riverBaselineM,
+        hydraulicallyConnected: bfsCell ? !bfsCell.isIsolatedDepression : null,
+      });
+
+      let inDistrict = isInsidePolygon(pt.lat, pt.lon, fallbackPolygon);
+      let distFromDistrictKm = distanceToPolygonKm(
+        pt.lat,
+        pt.lon,
+        fallbackPolygon
+      );
+
+      if (realDistrictFeature) {
+        inDistrict = booleanPointInPolygon([pt.lon, pt.lat], realDistrictFeature);
+        if (inDistrict) {
+          distFromDistrictKm = 0;
+        } else {
+          // Approximate distance to boundary center/vertices using Turf distance
+          const coords =
+            realDistrictFeature.geometry.type === 'Polygon'
+              ? realDistrictFeature.geometry.coordinates[0]
+              : realDistrictFeature.geometry.coordinates[0]?.[0] ?? [];
+          let minKm = Infinity;
+          const step = Math.max(1, Math.floor(coords.length / 40));
+          for (let i = 0; i < coords.length; i += step) {
+            const dKm = distance([pt.lon, pt.lat], coords[i], {
+              units: 'kilometers',
+            });
+            if (dKm < minKm) minKm = dKm;
+          }
+          distFromDistrictKm = Number.isFinite(minKm) ? minKm : 0;
+        }
+      }
+
+      const fact = getInterestingLocationFact(
+        elev,
+        slope,
+        pt.lat,
+        pt.lon,
+        district,
+        inDistrict
+      );
+
+      let nearbyPolygons = 0;
+      let nearbyAtRiskUnits = 0;
+      const probeRadiusKm = evaluatedBuildings.isRealFootprints ? 0.45 : 1.0;
+      for (const poly of evaluatedBuildings.items) {
+        const d = latLonToOffsetKm(
+          poly.centerLat,
+          poly.centerLon,
+          pt.lat,
+          pt.lon
+        );
+        if (Math.sqrt(d.dxKm * d.dxKm + d.dyKm * d.dyKm) <= probeRadiusKm) {
+          nearbyPolygons++;
+          if (poly.riskLevel === 'Crítico' || poly.riskLevel === 'Alto') {
+            nearbyAtRiskUnits += poly.unitsEstimated;
+          }
+        }
+      }
+
+      const estimatedPopAtRisk = Math.round(
+        nearbyAtRiskUnits * combinedExposure.calibratedFactor
+      );
+
+      return {
+        elev,
+        slope,
+        isRealDem,
+        bfsCell,
+        zone,
+        risk,
+        fact,
+        inDistrict,
+        distFromDistrictKm,
+        nearbyPolygons,
+        nearbyAtRiskUnits,
+        estimatedPopAtRisk,
+      };
+    },
+    [
+      clickedRealSrtm,
+      district,
+      riverBaselineM,
+      useConnectedBfs,
+      bfsFloodResult,
+      fallbackPolygon,
+      realDistrictFeature,
+      evaluatedBuildings,
+      combinedExposure.calibratedFactor,
+      realTerrariumTick,
+    ]
+  );
+
+  const activePoint = hoverPoint ?? selectedPoint;
+
+  const activeInspection = useMemo(
+    () => inspectPoint(activePoint, !hoverPoint),
+    [inspectPoint, activePoint, hoverPoint]
+  );
+
+  const clickedInspection = useMemo(
+    () => inspectPoint(selectedPoint, true),
+    [inspectPoint, selectedPoint]
+  );
+
+  // Compute NEW proximal flooded surface area using ONLY real NASA SRTM Terrarium satellite DEM
+  // (excluding normal river channel <= district.riverBaselineM + 1.5m), split into:
+  // inside district, outside within 5 km buffer, and combined sum
+  const floodSurfaceStats = useMemo(() => {
+    const {
+      cols,
+      rows,
+      zoneArr,
+      elevArr,
+      slopeArr,
+      cellAreaKm2Arr,
+      districtAreaKm2,
+      buffer5kmAreaKm2,
+      totalZoneCells,
+      validDemZoneCells,
+    } = demSpatialGrid;
+    const normalRiverLevelM = district.riverBaselineM + 1.5;
+    const floodThresholdM = Math.max(normalRiverLevelM + 2.5, riverBaselineM + 2.5);
+
+    let floodedDistrictKm2 = 0;
+    let floodedBuffer5kmKm2 = 0;
+
+    for (let gy = 0; gy < rows; gy++) {
+      const cellAreaKm2 = cellAreaKm2Arr[gy];
+      const rowOff = gy * cols;
+      for (let gx = 0; gx < cols; gx++) {
+        const idx = rowOff + gx;
+        const zone = zoneArr[idx];
+        if (zone === 0) continue;
+
+        const elevM = elevArr[idx];
+        if (Number.isNaN(elevM)) continue;
+
+        const isGentle = slopeArr[idx] <= 8.0;
+        const isNewFloodSurge =
+          isGentle && elevM > normalRiverLevelM && elevM < floodThresholdM;
+
+        if (isNewFloodSurge) {
+          if (zone === 1) {
+            floodedDistrictKm2 += cellAreaKm2;
+          } else {
+            floodedBuffer5kmKm2 += cellAreaKm2;
+          }
+        }
+      }
+    }
+
+    const floodedTotalKm2 = floodedDistrictKm2 + floodedBuffer5kmKm2;
+    const totalArea5kmKm2 = districtAreaKm2 + buffer5kmAreaKm2;
+    const districtFloodPct =
+      districtAreaKm2 > 0 ? (floodedDistrictKm2 / districtAreaKm2) * 100 : 0;
+    const buffer5kmFloodPct =
+      buffer5kmAreaKm2 > 0 ? (floodedBuffer5kmKm2 / buffer5kmAreaKm2) * 100 : 0;
+    const totalFloodPct =
+      totalArea5kmKm2 > 0 ? (floodedTotalKm2 / totalArea5kmKm2) * 100 : 0;
+
+    return {
+      floodedDistrictKm2,
+      floodedBuffer5kmKm2,
+      floodedTotalKm2,
+      districtAreaKm2,
+      buffer5kmAreaKm2,
+      totalArea5kmKm2,
+      districtFloodPct,
+      buffer5kmFloodPct,
+      totalFloodPct,
+      realDemPct:
+        totalZoneCells > 0
+          ? Math.round((validDemZoneCells / totalZoneCells) * 100)
+          : 0,
+      realDemReady: validDemZoneCells > 0,
+      normalRiverLevelM,
+      floodThresholdM,
+    };
+  }, [demSpatialGrid, district.riverBaselineM, riverBaselineM]);
+
+  useEffect(() => {
+    if (!onLiveMapSummaryChange) return;
+    const buildingsSourceLabel = evaluatedBuildings.isImportedOpenBuildings
+      ? `Google Open Buildings v3 (${importedFileLabel ?? 'archivo importado'})`
+      : evaluatedBuildings.isRealFootprints
+        ? 'OpenStreetMap (Overpass) + filtro SRTM 30 m'
+        : 'Referencia Open Buildings v3 + Sentinel-2 2026';
+
+    const effectiveFloodDistrictKm2 =
+      useConnectedBfs && bfsFloodResult.realDemReady
+        ? bfsFloodResult.connectedSurgeDistrictKm2
+        : floodSurfaceStats.floodedDistrictKm2;
+    const effectiveFloodBuffer5kmKm2 =
+      useConnectedBfs && bfsFloodResult.realDemReady
+        ? bfsFloodResult.connectedSurgeBuffer5kmKm2
+        : floodSurfaceStats.floodedBuffer5kmKm2;
+    const effectiveFloodTotalKm2 =
+      useConnectedBfs && bfsFloodResult.realDemReady
+        ? bfsFloodResult.connectedSurgeTotalKm2
+        : floodSurfaceStats.floodedTotalKm2;
+
+    onLiveMapSummaryChange({
+      activePointLabel: selectedPoint.label,
+      activeLat: selectedPoint.lat,
+      activeLon: selectedPoint.lon,
+      activeElevM: clickedInspection.elev,
+      activeSlopeDeg: clickedInspection.slope,
+      activeHeightAboveRiverM: clickedInspection.risk.heightAboveRiverM,
+      activeIriScore: clickedInspection.risk.iriScore,
+      activeRiskLevel: clickedInspection.risk.level,
+      activeZoneLabel: clickedInspection.zone.label,
+      inDistrict: clickedInspection.inDistrict,
+      floodedDistrictKm2: Number(effectiveFloodDistrictKm2.toFixed(2)),
+      floodedBuffer5kmKm2: Number(effectiveFloodBuffer5kmKm2.toFixed(2)),
+      floodedTotalKm2: Number(effectiveFloodTotalKm2.toFixed(2)),
+      satFloodedDistrictKm2: satMetrics?.districtWaterKm2 ?? null,
+      satFloodedBuffer5kmKm2: satMetrics?.buffer5kmWaterKm2 ?? null,
+      satFloodedTotalKm2: satMetrics?.totalZoneWaterKm2 ?? null,
+      buildingsTotalCount: evaluatedBuildings.totalCount,
+      buildingsTotalUnits: evaluatedBuildings.totalUnits,
+      buildingsAtRiskCount: evaluatedBuildings.atRiskCount,
+      buildingsAtRiskUnits: evaluatedBuildings.atRiskUnits,
+      estimatedPopAtRiskTotal: combinedExposure.estimatedPopAtRisk,
+      estimatedPopCoveredTotal: combinedExposure.estimatedPopCovered,
+      calibratedPopFactor: combinedExposure.calibratedFactor,
+      dwellingStockCoveragePct: combinedExposure.dwellingStockCoveragePct,
+      pctDistrictPopAtRisk: combinedExposure.pctDistrictPopAtRisk,
+      buildingsSourceLabel,
+    });
+  }, [
+    onLiveMapSummaryChange,
+    selectedPoint,
+    clickedInspection,
+    floodSurfaceStats,
+    useConnectedBfs,
+    bfsFloodResult,
+    satMetrics,
+    evaluatedBuildings,
+    combinedExposure,
+    importedFileLabel,
+  ]);
+
+  // West-to-East real SRTM elevation cross-section across the real district bounding box
+  const crossSection = useMemo(() => {
+    const [west, south, east, north] = activeBbox;
+    const midLat = (south + north) / 2;
+    const transectLat = midLat + profileLatOffsetKm / 110.78;
+    const samples = 96;
+    const points: Array<{xKm: number; elev: number; lat: number; lon: number}> =
+      [];
+    const spanKm = distance([west, transectLat], [east, transectLat], {
+      units: 'kilometers',
+    });
+    const halfSpan = Math.max(1, spanKm / 2);
+
+    for (let i = 0; i <= samples; i++) {
+      const t = i / samples;
+      const lon = west + t * (east - west);
+      const xKm = -halfSpan + t * 2 * halfSpan;
+      const real = sampleCachedTerrariumElevation(transectLat, lon, 12);
+      points.push({
+        xKm,
+        lat: transectLat,
+        lon,
+        elev: real
+          ? real.elevM
+          : sampleDistrictElevation(transectLat, lon, district),
+      });
+    }
+    return {points, halfSpan, transectLat};
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeBbox, profileLatOffsetKm, district, realTerrariumTick]);
+
+  const profileSvgWidth = 600;
+  const profileSvgHeight = 136;
+  const padX = 42;
+  const padTop = 14;
+  const padBottom = 24;
+
+  const {minElevAxis, maxElevAxis} = useMemo(() => {
+    const vals = crossSection.points.map((p) => p.elev);
+    const minVal = vals.length ? Math.min(...vals, district.minElevM) : district.minElevM;
+    const maxVal = vals.length ? Math.max(...vals, district.maxElevM) : district.maxElevM;
+    return {
+      minElevAxis: Math.max(0, Math.floor((minVal - 8) / 10) * 10),
+      maxElevAxis: Math.ceil((maxVal + 12) / 10) * 10,
+    };
+  }, [crossSection.points, district.minElevM, district.maxElevM]);
+
+  const elevTicks = useMemo(() => {
+    const step = Math.max(10, Math.round((maxElevAxis - minElevAxis) / 3 / 5) * 5);
+    return [
+      minElevAxis + Math.round(step * 0.5),
+      minElevAxis + Math.round(step * 1.5),
+      minElevAxis + Math.round(step * 2.5),
+    ];
+  }, [minElevAxis, maxElevAxis]);
+
+  const profilePath = useMemo(() => {
+    const pts = crossSection.points;
+    if (pts.length === 0) return '';
+    return pts
+      .map((p, i) => {
+        const x = padX + (i / (pts.length - 1)) * (profileSvgWidth - padX - 14);
+        const yNorm =
+          (p.elev - minElevAxis) / Math.max(1, maxElevAxis - minElevAxis);
+        const y =
+          profileSvgHeight -
+          padBottom -
+          yNorm * (profileSvgHeight - padTop - padBottom);
+        return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+  }, [crossSection.points, minElevAxis, maxElevAxis]);
+
+  const profileAreaPath = useMemo(() => {
+    if (!profilePath) return '';
+    const endX = profileSvgWidth - 14;
+    const baseY = profileSvgHeight - padBottom;
+    return `${profilePath} L${endX},${baseY} L${padX},${baseY} Z`;
+  }, [profilePath]);
+
+  const floodCritElev = riverBaselineM + 6;
+  const floodLineY =
+    profileSvgHeight -
+    padBottom -
+    Math.max(
+      0,
+      Math.min(
+        1,
+        (floodCritElev - minElevAxis) / Math.max(1, maxElevAxis - minElevAxis)
+      )
+    ) *
+      (profileSvgHeight - padTop - padBottom);
+
+  const maxNsOffsetKm = useMemo(() => {
+    const [, south, , north] = activeBbox;
+    return Math.max(2, (((north - south) * 110.78) / 2) * 0.8);
+  }, [activeBbox]);
+
+  const activeLayerCount =
+    Number(showSatelliteWater) +
+    Number(useConnectedBfs) +
+    Number(highlightSafeZones) +
+    Number(showPolysOverlay) +
+    Number(shelters.length > 0 && showSheltersOverlay);
+
+  const sensorShortLabel =
+    satSensorMode === 'fusion'
+      ? 'S1+S2'
+      : satSensorMode === 's2-mndwi'
+        ? `S2 ${activeS2Index === 'aweish' ? 'AWEIsh' : activeS2Index.toUpperCase()}`
+        : activeS1Method === 'sdwi-log'
+          ? 'S1 SDWI'
+          : activeS1Method === 'vv-otsu'
+            ? 'S1 Otsu'
+            : 'S1 SAR';
+
+  const basemapShortLabel =
+    basemap === 'esri'
+      ? 'Esri HD'
+      : basemap === 'sentinel'
+        ? 'Sentinel-2'
+        : 'OSM Vial';
+
+  return (
+    <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden transition-colors">
+      {/* Map Header & Primary View Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/90">
+        <div className="min-w-0">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+            {isGaul
+              ? `Mapa de Riesgos · ${district.name} (${district.department})${radiusKm > 0 ? ` + ${radiusKm.toFixed(1)} km` : ''}`
+              : `Mapa de Riesgos · Radio ${radiusKm.toFixed(1)} km`}
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+            {boundarySourceLabel} · Haz clic en el mapa para inspeccionar cota e índice IRI
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-slate-200/75 dark:bg-slate-800 rounded-lg shrink-0">
+          {(
+            [
+              {id: 'flood-risk', label: 'Riesgo IRI'},
+              {id: 'hypsometric', label: 'Elevación'},
+              {id: 'classes', label: '5 Pisos'},
+            ] as const
+          ).map((mode) => (
+            <button
+              key={mode.id}
+              type="button"
+              onClick={() => setRenderMode(mode.id)}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                renderMode === mode.id
+                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              {mode.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Compact Map Controls Toolbar with Organized Dropdown Menus */}
+      <div
+        ref={toolbarRef}
+        className="relative flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Dropdown 1: Mapa Base & Opacidad SRTM */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-expanded={openMapMenu === 'basemap'}
+              onClick={() =>
+                setOpenMapMenu((prev) =>
+                  prev === 'basemap' ? null : 'basemap'
+                )
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                openMapMenu === 'basemap'
+                  ? 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white'
+                  : 'bg-white dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+              <span>Base: {basemapShortLabel}</span>
+              <span className="text-slate-400 dark:text-slate-500 font-mono tabular-nums">
+                · {Math.round(overlayOpacity * 100)}%
+              </span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                  openMapMenu === 'basemap' ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+
+            {openMapMenu === 'basemap' && (
+              <div className="absolute left-0 top-full mt-1.5 z-[1100] w-72 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-3 space-y-3">
+                <div>
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                    Capa cartográfica base
+                  </div>
+                  <div className="space-y-1">
+                    {(Object.keys(BASEMAP_SOURCES) as BasemapId[]).map((id) => {
+                      const active = basemap === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setBasemap(id)}
+                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                              : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span>{BASEMAP_SOURCES[id].label}</span>
+                          {active && <Check className="w-3.5 h-3.5" aria-hidden="true" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="srtm-opacity-slider"
+                      className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      Opacidad capa SRTM
+                    </label>
+                    <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                      {Math.round(overlayOpacity * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="srtm-opacity-slider"
+                    type="range"
+                    min="0"
+                    max="0.9"
+                    step="0.05"
+                    value={overlayOpacity}
+                    onChange={(e) => setOverlayOpacity(parseFloat(e.target.value))}
+                    className="w-full accent-sky-600 cursor-pointer"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Dropdown 2: Capas & Edificaciones */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-expanded={openMapMenu === 'layers'}
+              onClick={() =>
+                setOpenMapMenu((prev) => (prev === 'layers' ? null : 'layers'))
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                openMapMenu === 'layers'
+                  ? 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white'
+                  : 'bg-white dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              <span>Capas ({activeLayerCount})</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                  openMapMenu === 'layers' ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+
+            {openMapMenu === 'layers' && (
+              <div className="absolute left-0 top-full mt-1.5 z-[1100] w-72 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-3 space-y-2.5">
+                <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  Capas visibles en el mapa
+                </div>
+
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
+                  <span>Agua Satelital (Sentinel)</span>
+                  <input
+                    type="checkbox"
+                    checked={showSatelliteWater}
+                    onChange={(e) => setShowSatelliteWater(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 accent-sky-600"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
+                  <span>Conectividad hidráulica (BFS DEM)</span>
+                  <input
+                    type="checkbox"
+                    checked={useConnectedBfs}
+                    onChange={(e) => setUseConnectedBfs(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 accent-sky-600"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-[#00c896] border border-emerald-900 inline-block" />
+                    Zonas Seguras (Riesgo Bajo)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={highlightSafeZones}
+                    onChange={(e) => setHighlightSafeZones(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 accent-emerald-600"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
+                  <span>Viviendas Base 2026</span>
+                  <input
+                    type="checkbox"
+                    checked={showPolysOverlay}
+                    onChange={(e) => setShowPolysOverlay(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 accent-sky-600"
+                  />
+                </label>
+
+                {shelters.length > 0 && (
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
+                    <span>Refugios ({shelters.length})</span>
+                    <input
+                      type="checkbox"
+                      checked={showSheltersOverlay}
+                      onChange={(e) => setShowSheltersOverlay(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-600 accent-emerald-600"
+                    />
+                  </label>
+                )}
+
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                  <button
+                    type="button"
+                    disabled={Boolean(importProgressLabel)}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-900 dark:text-emerald-200 rounded-md border border-emerald-200 dark:border-emerald-800 cursor-pointer disabled:opacity-60"
+                  >
+                    <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                    {importProgressLabel
+                      ? importProgressLabel
+                      : importedFileLabel
+                        ? `Open Buildings (${importedBuildings.length.toLocaleString('es-PY')})`
+                        : 'Importar Open Buildings (.shp/.geojson)'}
+                  </button>
+                  {importedFileLabel && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImportedBuildings([]);
+                        setImportedFileLabel(null);
+                        setImportError(null);
+                      }}
+                      className="w-full text-center text-[11px] text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                    >
+                      Quitar archivo importado ({importedFileLabel})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Dropdown 3: Configuración Satelital Sentinel-1 / Sentinel-2 */}
+          {showSatelliteWater && (
+            <div className="relative">
+              <button
+                type="button"
+                aria-expanded={openMapMenu === 'satellite'}
+                onClick={() =>
+                  setOpenMapMenu((prev) =>
+                    prev === 'satellite' ? null : 'satellite'
+                  )
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  openMapMenu === 'satellite'
+                    ? 'bg-sky-700 text-white border-sky-700'
+                    : 'bg-sky-50 dark:bg-sky-950/60 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-200 hover:bg-sky-100 dark:hover:bg-sky-900/60'
+                }`}
+              >
+                <Droplets className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Satélite: {sensorShortLabel}</span>
+                {satMetrics?.lowCoverageWarning && (
+                  <AlertTriangle
+                    className="w-3.5 h-3.5 text-amber-500"
+                    aria-label="Cobertura menor al 85%"
+                  />
+                )}
+                <ChevronDown
+                  className={`w-3.5 h-3.5 opacity-75 transition-transform ${
+                    openMapMenu === 'satellite' ? 'rotate-180' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              {openMapMenu === 'satellite' && (
+                <div className="absolute left-0 sm:left-auto sm:right-0 lg:left-0 lg:right-auto top-full mt-1.5 z-[1100] w-[320px] sm:w-[360px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-3.5 space-y-3 text-xs">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      Calibración Satelital (Copernicus)
+                    </span>
+                    {onExportSatelliteCsv && (
+                      <button
+                        type="button"
+                        onClick={onExportSatelliteCsv}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" aria-hidden="true" />
+                        CSV
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Sensor selector */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Sensor activo
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
+                      {(
+                        [
+                          {id: 'fusion', label: 'Fusión S1+S2'},
+                          {id: 's2-mndwi', label: 'S2 Óptico'},
+                          {id: 's1-sar', label: 'S1 SAR'},
+                        ] as const
+                      ).map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          onClick={() => setSatSensorMode(mode.id)}
+                          className={`px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                            satSensorMode === mode.id
+                              ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs'
+                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {mode.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* S2 Optical Index & S1 SAR Method selectors */}
+                  <div className="space-y-2">
+                    {satSensorMode !== 's1-sar' && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Índice óptico Sentinel-2
+                        </div>
+                        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
+                          {(
+                            [
+                              {id: 'mndwi', label: 'MNDWI'},
+                              {id: 'aweish', label: 'AWEIsh'},
+                              {id: 'ndwi', label: 'NDWI 10m'},
+                            ] as const
+                          ).map((idx) => (
+                            <button
+                              key={idx.id}
+                              type="button"
+                              onClick={() => setActiveS2Index(idx.id)}
+                              className={`px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                                activeS2Index === idx.id
+                                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs'
+                                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                            >
+                              {idx.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {satSensorMode !== 's2-mndwi' && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Método radar Sentinel-1 SAR
+                        </div>
+                        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
+                          {(
+                            [
+                              {id: 'vv-vh', label: 'VV + VH'},
+                              {id: 'sdwi-log', label: 'SDWI log'},
+                              {id: 'vv-otsu', label: 'VV Otsu'},
+                            ] as const
+                          ).map((mtd) => (
+                            <button
+                              key={mtd.id}
+                              type="button"
+                              onClick={() => setActiveS1Method(mtd.id)}
+                              className={`px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                                activeS1Method === mtd.id
+                                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs'
+                                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                            >
+                              {mtd.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Water view mode */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Visualización de lámina de agua
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {(
+                        [
+                          {id: 'new-only', label: 'Solo Crecida Nueva'},
+                          {id: 'both', label: 'Crecida + Cauce Ref.'},
+                          {id: 'november', label: 'Cauce Normal'},
+                          {id: 'current', label: 'Lámina Total'},
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSatWaterMode(opt.id)}
+                          className={`px-2.5 py-1.5 rounded border text-[11px] font-medium text-left transition-colors cursor-pointer ${
+                            satWaterMode === opt.id
+                              ? 'bg-sky-700 text-white border-sky-700'
+                              : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* SAR backdrop toggle */}
+                  {satSensorMode !== 's2-mndwi' && (
+                    <label className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 cursor-pointer text-[11px] text-slate-700 dark:text-slate-200">
+                      <span>Fondo radar SAR (escala de grises)</span>
+                      <input
+                        type="checkbox"
+                        checked={showSarBackdrop}
+                        onChange={(e) => setShowSarBackdrop(e.target.checked)}
+                        className="rounded border-slate-300 accent-sky-600"
+                      />
+                    </label>
+                  )}
+
+                  {/* Threshold sliders */}
+                  <div className="space-y-2.5 pt-1 border-t border-slate-200 dark:border-slate-800">
+                    {satSensorMode !== 's1-sar' && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <label
+                            htmlFor="map-mndwi-slider"
+                            className="text-slate-600 dark:text-slate-300"
+                          >
+                            Umbral{' '}
+                            {activeS2Index === 'aweish'
+                              ? 'AWEIsh'
+                              : activeS2Index.toUpperCase()}{' '}
+                            (óptico)
+                          </label>
+                          <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
+                            {activeMndwiThreshold >= 0 ? '+' : ''}
+                            {activeMndwiThreshold.toFixed(2)}
+                          </strong>
+                        </div>
+                        <input
+                          id="map-mndwi-slider"
+                          type="range"
+                          min={activeS2Index === 'aweish' ? '-0.40' : '-0.20'}
+                          max={activeS2Index === 'aweish' ? '0.40' : '0.30'}
+                          step="0.02"
+                          value={activeMndwiThreshold}
+                          onChange={(e) =>
+                            setActiveMndwiThreshold(parseFloat(e.target.value))
+                          }
+                          className="w-full accent-sky-600 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {satSensorMode !== 's2-mndwi' && activeS1Method === 'vv-vh' && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <label
+                            htmlFor="map-sar-slider"
+                            className="text-slate-600 dark:text-slate-300"
+                          >
+                            Umbral SAR VV (radar)
+                          </label>
+                          <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
+                            {activeSarDbThreshold.toFixed(1)} dB
+                          </strong>
+                        </div>
+                        <input
+                          id="map-sar-slider"
+                          type="range"
+                          min="-20.0"
+                          max="-12.0"
+                          step="0.5"
+                          value={activeSarDbThreshold}
+                          onChange={(e) =>
+                            setActiveSarDbThreshold(parseFloat(e.target.value))
+                          }
+                          className="w-full accent-sky-600 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {satSensorMode !== 's2-mndwi' && activeS1Method === 'sdwi-log' && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <label
+                            htmlFor="map-sdwi-slider"
+                            className="text-slate-600 dark:text-slate-300"
+                          >
+                            Umbral SDWI log (VV×VH)
+                          </label>
+                          <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
+                            {activeSdwiThreshold >= 0 ? '+' : ''}
+                            {activeSdwiThreshold.toFixed(2)}
+                          </strong>
+                        </div>
+                        <input
+                          id="map-sdwi-slider"
+                          type="range"
+                          min="-1.50"
+                          max="1.50"
+                          step="0.05"
+                          value={activeSdwiThreshold}
+                          onChange={(e) =>
+                            setActiveSdwiThreshold(parseFloat(e.target.value))
+                          }
+                          className="w-full accent-sky-600 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {satSensorMode !== 's2-mndwi' && activeS1Method === 'vv-otsu' && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <label
+                            htmlFor="map-otsu-slider"
+                            className="text-slate-600 dark:text-slate-300"
+                          >
+                            Otsu AOI (
+                            {satMetrics?.otsuThresholdDb != null
+                              ? `${satMetrics.otsuThresholdDb.toFixed(1)} dB`
+                              : 'auto'}
+                            ) · Sesgo
+                          </label>
+                          <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
+                            {activeOtsuBiasDb >= 0 ? '+' : ''}
+                            {activeOtsuBiasDb.toFixed(1)} dB
+                          </strong>
+                        </div>
+                        <input
+                          id="map-otsu-slider"
+                          type="range"
+                          min="-3.0"
+                          max="3.0"
+                          step="0.5"
+                          value={activeOtsuBiasDb}
+                          onChange={(e) =>
+                            setActiveOtsuBiasDb(parseFloat(e.target.value))
+                          }
+                          className="w-full accent-sky-600 cursor-pointer"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Compact scene dates & coverage info */}
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                    {s2ScenesLoading ? (
+                      <div>Buscando escenas Sentinel-1 / Sentinel-2...</div>
+                    ) : s2Scenes ? (
+                      <>
+                        {satSensorMode !== 's1-sar' && (
+                          <div>
+                            S2: {s2Scenes.baselineDate ?? s2Scenes.novemberDate ?? 'S/E'} →{' '}
+                            {s2Scenes.currentDate ?? 'S/E'}
+                            {s2Scenes.currentCloudPct !== null
+                              ? ` (${s2Scenes.currentCloudPct}% nubes)`
+                              : ''}
+                          </div>
+                        )}
+                        {satSensorMode !== 's2-mndwi' && (
+                          <div>
+                            S1 SAR: {s2Scenes.s1BaselineDate ?? 'S/E'} →{' '}
+                            {s2Scenes.s1CurrentDate ?? 'S/E'}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div>Escenas satelitales no disponibles para este sector</div>
+                    )}
+
+                    {satMetrics && satMetrics.tilesSampled > 0 && (
+                      <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
+                        <span>
+                          Cob. comparable:{' '}
+                          <strong>
+                            {satMetrics.comparablePct !== null
+                              ? `${satMetrics.comparablePct}%`
+                              : 'S/D'}
+                          </strong>
+                        </span>
+                        <span>
+                          Cauce JRC:{' '}
+                          <strong>
+                            {satMetrics.baseWaterKm2 !== null
+                              ? `${satMetrics.baseWaterKm2.toFixed(2)} km²`
+                              : 'S/D'}
+                          </strong>
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".shp,.prj,.geojson,.json,.csv"
+            multiple
+            onChange={handleOpenBuildingsUpload}
+            className="hidden"
+          />
+        </div>
+
+        <div className="flex items-center gap-2">
+          {importedFileLabel && (
+            <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400">
+              {importedBuildings.length.toLocaleString('es-PY')} edificios cargados
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={fitMapToAoi}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md border border-slate-200 dark:border-slate-700 cursor-pointer whitespace-nowrap"
+          >
+            <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
+            Encuadrar
+          </button>
+        </div>
+      </div>
+
+      {importError && (
+        <div className="px-4 py-1.5 bg-red-50 dark:bg-red-950/50 border-b border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+          {importError}
+        </div>
+      )}
+
+      {/* Clean 3-metric Flooded Surface Strip */}
+      {(() => {
+        const hasSatNewFlood =
+          showSatelliteWater &&
+          satMetrics &&
+          satMetrics.districtWaterKm2 !== null &&
+          satMetrics.buffer5kmWaterKm2 !== null &&
+          satMetrics.totalZoneWaterKm2 !== null;
+
+        const useBfsMetrics = useConnectedBfs && bfsFloodResult.realDemReady;
+        const topoDistrictKm2 = useBfsMetrics
+          ? bfsFloodResult.connectedSurgeDistrictKm2
+          : floodSurfaceStats.floodedDistrictKm2;
+        const topoBuffer5kmKm2 = useBfsMetrics
+          ? bfsFloodResult.connectedSurgeBuffer5kmKm2
+          : floodSurfaceStats.floodedBuffer5kmKm2;
+        const topoTotalKm2 = useBfsMetrics
+          ? bfsFloodResult.connectedSurgeTotalKm2
+          : floodSurfaceStats.floodedTotalKm2;
+
+        const mainDistrictKm2 = hasSatNewFlood
+          ? satMetrics.districtWaterKm2!
+          : topoDistrictKm2;
+        const mainBuffer5kmKm2 = hasSatNewFlood
+          ? satMetrics.buffer5kmWaterKm2!
+          : topoBuffer5kmKm2;
+        const mainTotalKm2 = hasSatNewFlood
+          ? satMetrics.totalZoneWaterKm2!
+          : topoTotalKm2;
+
+        const areaDistKm2 = useBfsMetrics
+          ? bfsFloodResult.grid.districtAreaKm2
+          : floodSurfaceStats.districtAreaKm2;
+        const areaBufKm2 = useBfsMetrics
+          ? bfsFloodResult.grid.buffer5kmAreaKm2
+          : floodSurfaceStats.buffer5kmAreaKm2;
+        const areaTotKm2 = areaDistKm2 + areaBufKm2;
+
+        const mainDistrictPct =
+          areaDistKm2 > 0 ? (mainDistrictKm2 / areaDistKm2) * 100 : 0;
+        const mainBufferPct =
+          areaBufKm2 > 0 ? (mainBuffer5kmKm2 / areaBufKm2) * 100 : 0;
+        const mainTotalPct =
+          areaTotKm2 > 0 ? (mainTotalKm2 / areaTotKm2) * 100 : 0;
+        const srtmReady = useBfsMetrics || floodSurfaceStats.realDemReady;
+
+        return (
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Superficie inundable · {district.name} + Buffer 5 km
+              </div>
+              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                {hasSatNewFlood
+                  ? `${sensorShortLabel} + JRC + SRTM · Cauce base (${(satMetrics.baseWaterKm2 ?? 0).toFixed(2)} km²) excluido`
+                  : srtmReady
+                    ? useBfsMetrics
+                      ? `BFS conectado al cauce (cota ${bfsTargetWaterM.toFixed(2)} m) · ${bfsFloodResult.isolatedTotalKm2.toFixed(2)} km² aisladas excluidas`
+                      : `SRTM ${floodSurfaceStats.normalRiverLevelM.toFixed(1)}–${floodSurfaceStats.floodThresholdM.toFixed(1)} m s.n.m.`
+                    : 'Sincronizando NASA SRTM...'}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="border border-cyan-300 dark:border-cyan-800 bg-white dark:bg-slate-950/70 rounded-lg px-3.5 py-2.5">
+                <div className="text-[11px] font-medium text-cyan-800 dark:text-cyan-300">
+                  Dentro de {district.name}
+                </div>
+                {!hasSatNewFlood && !srtmReady ? (
+                  <div className="text-sm font-mono text-slate-500 dark:text-slate-400 mt-1">
+                    Cargando...
+                  </div>
+                ) : (
+                  <div className="text-lg font-mono tabular-nums font-bold text-cyan-800 dark:text-cyan-300 mt-0.5">
+                    {mainDistrictKm2.toFixed(2)} km²
+                    <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400 ml-2">
+                      {mainDistrictPct.toFixed(1)}% · {Math.round(mainDistrictKm2 * 100).toLocaleString('es-PY')} ha
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 rounded-lg px-3.5 py-2.5">
+                <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  Buffer externo (5 km)
+                </div>
+                {!hasSatNewFlood && !srtmReady ? (
+                  <div className="text-sm font-mono text-slate-500 dark:text-slate-400 mt-1">
+                    Cargando...
+                  </div>
+                ) : (
+                  <div className="text-lg font-mono tabular-nums font-bold text-amber-700 dark:text-amber-400 mt-0.5">
+                    {mainBuffer5kmKm2.toFixed(2)} km²
+                    <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400 ml-2">
+                      {mainBufferPct.toFixed(1)}% · {Math.round(mainBuffer5kmKm2 * 100).toLocaleString('es-PY')} ha
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 rounded-lg px-3.5 py-2.5">
+                <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  Total área analizada
+                </div>
+                {!hasSatNewFlood && !srtmReady ? (
+                  <div className="text-sm font-mono text-slate-500 dark:text-slate-400 mt-1">
+                    Cargando...
+                  </div>
+                ) : (
+                  <div className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100 mt-0.5">
+                    {mainTotalKm2.toFixed(2)} km²
+                    <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400 ml-2">
+                      {mainTotalPct.toFixed(1)}% · {Math.round(mainTotalKm2 * 100).toLocaleString('es-PY')} ha
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      <div className="grid grid-cols-1 xl:grid-cols-12">
+        {/* Real Interactive Satellite + SRTM Map Column */}
+        <div className="xl:col-span-7 p-4 border-b xl:border-b-0 xl:border-r border-slate-200 dark:border-slate-800 flex flex-col">
+          <div
+            ref={mapWrapperRef}
+            className="relative w-full h-[440px] sm:h-[520px] xl:h-[600px] border border-slate-300 dark:border-slate-700 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-950"
+          >
+            <div
+              ref={mapContainerRef}
+              className="w-full h-full cursor-crosshair"
+            />
+
+            {/* Floating Click Popover anchored over the clicked coordinate */}
+            {clickPopupOpen &&
+              popupPixel &&
+              (() => {
+                const wrapW = mapWrapperRef.current?.clientWidth ?? 520;
+                const wrapH = mapWrapperRef.current?.clientHeight ?? 600;
+                const xPct = Math.max(
+                  6,
+                  Math.min(94, (popupPixel.x / Math.max(1, wrapW)) * 100)
+                );
+                const yPct = Math.max(
+                  6,
+                  Math.min(94, (popupPixel.y / Math.max(1, wrapH)) * 100)
+                );
+                const showBelow = yPct < 48;
+                const alignXClass =
+                  xPct < 30
+                    ? '-translate-x-[12%]'
+                    : xPct > 70
+                      ? '-translate-x-[88%]'
+                      : '-translate-x-1/2';
+
+                const topoRiskAssessment =
+                  clickedInspection.risk.level === 'Crítico'
+                    ? 'Lámina de agua / anegamiento probable en cota baja'
+                    : clickedInspection.risk.level === 'Alto'
+                      ? 'Franja de desborde en crecida extraordinaria'
+                      : clickedInspection.risk.level === 'Moderado'
+                        ? 'Escorrentía urbana sin desborde directo'
+                        : 'Terreno seco · fuera de lámina de desborde topográfico';
+
+                return (
+                  <div
+                    role="dialog"
+                    aria-label="Detalle del punto seleccionado y fuentes de datos"
+                    style={{left: `${xPct}%`, top: `${yPct}%`}}
+                    className={`absolute z-[1000] w-[300px] sm:w-[336px] max-h-[86%] overflow-y-auto bg-white/98 dark:bg-slate-900/95 backdrop-blur-xs border border-slate-300 dark:border-slate-700 shadow-xl rounded-lg p-3 text-xs ${alignXClass} ${
+                      showBelow
+                        ? 'translate-y-3'
+                        : '-translate-y-[calc(100%+12px)]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2 pb-2 mb-2 border-b border-slate-200 dark:border-slate-800">
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                          {selectedPoint.label}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          {selectedPoint.lat.toFixed(5)},{' '}
+                          {selectedPoint.lon.toFixed(5)} ·{' '}
+                          {isGaul
+                            ? clickedInspection.inDistrict
+                              ? `${district.name} (Límite INE)`
+                              : `Buffer (${clickedInspection.distFromDistrictKm.toFixed(2)} km)`
+                            : `Radio ${radiusKm.toFixed(1)} km`}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setClickPopupOpen(false)}
+                        aria-label="Cerrar ventana emergente"
+                        className="p-1 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+
+                    <div className="space-y-2 text-[11px]">
+                      <div className="border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800/60">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            Altitud y Pendiente
+                          </span>
+                          <span className="font-mono font-bold text-slate-900 dark:text-white">
+                            {clickedInspection.elev.toFixed(1)} m ·{' '}
+                            {clickedInspection.slope.toFixed(1)}°
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Piso altitudinal: {clickedInspection.zone.label}
+                        </div>
+                      </div>
+
+                      <div className="border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800/60">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            Crecida y Nivel del Río
+                          </span>
+                          <span className="font-mono font-bold text-sky-700 dark:text-sky-400">
+                            {clickedInspection.risk.heightAboveRiverM >= 0
+                              ? '+'
+                              : ''}
+                            {clickedInspection.risk.heightAboveRiverM.toFixed(1)}{' '}
+                            m s/cota
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
+                          {liveHydro?.dmhLevelM != null
+                            ? `Puerto ${liveHydro.dmhStation}: ${liveHydro.dmhLevelM.toFixed(2)} m (${
+                                (liveHydro.dmhVariationCm ?? 0) >= 0 ? '+' : ''
+                              }${liveHydro.dmhVariationCm ?? 0} cm · ${liveHydro.dmhAlertStatus})`
+                            : `Cota ref. local: ${riverBaselineM.toFixed(1)} m s.n.m.`}
+                        </div>
+                      </div>
+
+                      <div className="border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800/60">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            Cauce Actual y Pronóstico
+                          </span>
+                          <span className="font-mono font-bold text-slate-900 dark:text-white">
+                            {liveHydro?.glofasDischargeM3s != null
+                              ? `${Math.round(liveHydro.glofasDischargeM3s).toLocaleString('es-PY')} m³/s`
+                              : 'Sincronizando...'}
+                          </span>
+                        </div>
+                        {liveHydro?.glofasForecastPeakM3s != null && (
+                          <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5 font-mono">
+                            Pico proyectado 14 días:{' '}
+                            {Math.round(
+                              liveHydro.glofasForecastPeakM3s
+                            ).toLocaleString('es-PY')}{' '}
+                            m³/s
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800/60">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            Riesgo Topográfico (SRTM + IRI)
+                          </span>
+                          <span
+                            className="font-mono font-bold"
+                            style={{color: clickedInspection.risk.color}}
+                          >
+                            IRI {clickedInspection.risk.iriScore}/100 (
+                            {clickedInspection.risk.level})
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
+                          {topoRiskAssessment}
+                        </div>
+                        {useConnectedBfs && clickedInspection.bfsCell && (
+                          <div className="text-[10px] font-mono text-sky-700 dark:text-sky-400 mt-0.5">
+                            {clickedInspection.bfsCell.isIsolatedDepression
+                              ? 'BFS: Depresión aislada sin conexión superficial al cauce'
+                              : clickedInspection.bfsCell.connected
+                                ? clickedInspection.bfsCell.state === 1
+                                  ? 'BFS: Cauce fluvial conectado'
+                                  : `BFS: Conectado al río (lámina ~${clickedInspection.bfsCell.depthM.toFixed(1)} m)`
+                                : `BFS: Fuera de lámina conectada (${bfsTargetWaterM.toFixed(2)} m)`}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800/60">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            Población y Viviendas en Riesgo
+                          </span>
+                          <span className="font-mono font-bold text-slate-900 dark:text-white">
+                            {clickedInspection.nearbyAtRiskUnits > 0
+                              ? `~${clickedInspection.estimatedPopAtRisk.toLocaleString('es-PY')} hab. (${clickedInspection.nearbyAtRiskUnits} viv.)`
+                              : '0 hab. en riesgo directo'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Radio local 450 m · Factor INE{' '}
+                          {combinedExposure.calibratedFactor.toFixed(2)}{' '}
+                          hab./estructura
+                          {ineStats
+                            ? ` (Censo 2022: ${ineStats.occupancyRatePct}% ocupación)`
+                            : ''}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+          </div>
+
+          {/* Dynamic Color Legend */}
+          <div className="w-full mt-3 space-y-2">
+            {renderMode === 'flood-risk' ? (
+              <>
+                <div
+                  className="h-2 w-full rounded-sm border border-slate-200 dark:border-slate-700"
+                  style={{
+                    background:
+                      'linear-gradient(90deg, #00b87c 0%, #10b981 28%, #eab308 50%, #ea580c 72%, #dc2626 100%)',
+                  }}
+                />
+                <div className="flex justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  <span>IRI 0 · Segura</span>
+                  <span>Moderado</span>
+                  <span>Alto</span>
+                  <span>Crítico (&lt; +6 m s/río)</span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div
+                  className="h-2 w-full rounded-sm border border-slate-200 dark:border-slate-700"
+                  style={{
+                    background:
+                      'linear-gradient(90deg, #1d4ed8 0%, #0ea5e9 20%, #10b981 42%, #eab308 65%, #f97316 84%, #991b1b 100%)',
+                  }}
+                />
+                <div className="flex justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  <span>{district.minElevM} m</span>
+                  <span>
+                    {Math.round(
+                      district.minElevM +
+                        (district.maxElevM - district.minElevM) * 0.33
+                    )}{' '}
+                    m
+                  </span>
+                  <span>
+                    {Math.round(
+                      district.minElevM +
+                        (district.maxElevM - district.minElevM) * 0.66
+                    )}{' '}
+                    m
+                  </span>
+                  <span>{district.maxElevM} m</span>
+                </div>
+              </>
+            )}
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 dark:text-slate-400 pt-0.5">
+              {isGaul && (
+                <span className="inline-flex items-center gap-1.5 font-medium text-sky-700 dark:text-sky-400">
+                  <span className="w-3 h-0.5 inline-block bg-sky-500" />
+                  Límite distrital
+                </span>
+              )}
+              {(renderMode === 'flood-risk' ||
+                highlightSafeZones ||
+                showPolysOverlay) && (
+                <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
+                  <span className="w-2.5 h-2.5 inline-block bg-[#00c896] border border-emerald-900 rounded-xs" />
+                  Zona segura
+                </span>
+              )}
+              {showSatelliteWater && (
+                <>
+                  {(satWaterMode === 'both' ||
+                    satWaterMode === 'new-only' ||
+                    satWaterMode === 'current') && (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-cyan-700 dark:text-cyan-400">
+                      <span className="w-2.5 h-2.5 inline-block bg-[#00e5ff] border border-cyan-800 rounded-xs" />
+                      Crecida nueva
+                    </span>
+                  )}
+                  {(satWaterMode === 'both' || satWaterMode === 'november') && (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-blue-700 dark:text-blue-400">
+                      <span className="w-2.5 h-2.5 inline-block bg-[#1764AD] border border-blue-950 rounded-xs" />
+                      Cauce JRC
+                    </span>
+                  )}
+                </>
+              )}
+              {showPolysOverlay && (
+                <>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 inline-block bg-red-600 rounded-xs" />
+                    Vivienda Crítica
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 inline-block bg-orange-600 rounded-xs" />
+                    Riesgo Alto
+                  </span>
+                  <span className="font-mono text-slate-600 dark:text-slate-300">
+                    {buildingsStatus === 'loading'
+                      ? '· Cargando huellas...'
+                      : `· ${evaluatedBuildings.totalCount.toLocaleString('es-PY')} edificios (${evaluatedBuildings.atRiskCount.toLocaleString('es-PY')} en riesgo)`}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Click Inspector Readout + District Context + Cross Section */}
+        <div className="xl:col-span-5 p-4 flex flex-col justify-between gap-4">
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/80 dark:bg-slate-800/40 space-y-3">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {activePoint.label}
+              </span>
+              <span className="font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                {activePoint.lat.toFixed(4)}, {activePoint.lon.toFixed(4)}
+              </span>
+            </div>
+
+            {isGaul && (
+              <div className="text-[11px] font-medium text-sky-800 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 rounded-md px-2.5 py-1">
+                {activeInspection.inDistrict
+                  ? `Dentro de ${district.name} (${district.department})`
+                  : activeInspection.distFromDistrictKm <= radiusKm
+                    ? `Buffer ${radiusKm.toFixed(1)} km (~${activeInspection.distFromDistrictKm.toFixed(2)} km fuera del límite)`
+                    : 'Fuera del límite del distrito'}
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-2.5 pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Altitud {activeInspection.isRealDem ? 'SRTM' : 'Ref.'}
+                </div>
+                <div className="text-lg font-mono font-bold text-slate-900 dark:text-white mt-0.5">
+                  {activeInspection.elev.toFixed(1)}
+                  <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400 ml-1">
+                    m
+                  </span>
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Sobre cota
+                </div>
+                <div className="text-lg font-mono font-bold text-slate-900 dark:text-white mt-0.5">
+                  {activeInspection.risk.heightAboveRiverM >= 0 ? '+' : ''}
+                  {activeInspection.risk.heightAboveRiverM.toFixed(1)}
+                  <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400 ml-1">
+                    m
+                  </span>
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Índice IRI
+                </div>
+                <div
+                  className="text-lg font-mono font-bold mt-0.5"
+                  style={{color: activeInspection.risk.color}}
+                >
+                  {activeInspection.risk.iriScore}
+                  <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400 ml-0.5">
+                    /100
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md px-2.5 py-2">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Nivel de riesgo
+                </div>
+                <div
+                  className="font-semibold mt-0.5 flex items-center gap-1.5"
+                  style={{color: activeInspection.risk.color}}
+                >
+                  <span
+                    className="w-2 h-2 rounded-xs inline-block shrink-0"
+                    style={{backgroundColor: activeInspection.risk.color}}
+                    aria-hidden="true"
+                  />
+                  Riesgo {activeInspection.risk.level}
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md px-2.5 py-2">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Exposición local (INE)
+                </div>
+                <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                  {activeInspection.nearbyAtRiskUnits > 0
+                    ? `~${activeInspection.estimatedPopAtRisk.toLocaleString('es-PY')} hab. (${activeInspection.nearbyAtRiskUnits} viv.)`
+                    : '0 hab. en riesgo'}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md px-3 py-2 text-xs text-slate-700 dark:text-slate-300 leading-relaxed space-y-1">
+              <div>
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  Dato del sitio:{' '}
+                </span>
+                {activeInspection.fact}
+              </div>
+              {useConnectedBfs && activeInspection.bfsCell && (
+                <div className="text-[11px] font-mono text-sky-700 dark:text-sky-400">
+                  {activeInspection.bfsCell.isIsolatedDepression
+                    ? 'Conectividad BFS: Depresión aislada (sin conexión hidráulica superficial)'
+                    : activeInspection.bfsCell.connected
+                      ? activeInspection.bfsCell.state === 1
+                        ? 'Conectividad BFS: Cauce fluvial principal'
+                        : `Conectividad BFS: Desborde conectado (lámina ~${activeInspection.bfsCell.depthM.toFixed(1)} m a cota ${bfsTargetWaterM.toFixed(2)} m)`
+                      : `Conectividad BFS: Terreno alto fuera de lámina (${bfsTargetWaterM.toFixed(2)} m)`}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {district.id === 'asuncion' ? (
+            <div>
+              <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                Puntos críticos en Asunción
+              </div>
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden max-h-44 overflow-y-auto">
+                {ASUNCION_LANDMARKS.map((lm) => {
+                  const isSelected =
+                    Math.abs(selectedPoint.lat - lm.lat) < 0.0005 &&
+                    Math.abs(selectedPoint.lon - lm.lon) < 0.0005;
+                  const lmRisk = computeFloodRiskIndex(
+                    lm.elevationM,
+                    2.0,
+                    riverBaselineM,
+                    {districtDatumM: district.riverBaselineM}
+                  );
+                  return (
+                    <button
+                      key={lm.id}
+                      type="button"
+                      onClick={() =>
+                        void triggerPointInspection(lm.lat, lm.lon, lm.name, true)
+                      }
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-950 dark:text-sky-200 font-medium'
+                          : 'bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      <span className="truncate">{lm.name}</span>
+                      <span className="flex items-center gap-2 shrink-0 font-mono">
+                        <span
+                          className="text-[11px]"
+                          style={{color: lmRisk.color}}
+                        >
+                          {lmRisk.level}
+                        </span>
+                        <span className="text-slate-900 dark:text-slate-100">
+                          {lm.elevationM} m
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-white dark:bg-slate-900 space-y-2 text-xs">
+              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                Ficha Geográfica · {district.name} ({district.department})
+              </div>
+              <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                {district.summary}
+              </p>
+              <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] font-mono text-slate-700 dark:text-slate-300">
+                <div>Sistema: {district.riverSystem}</div>
+                <div className="text-right">
+                  Rango: {district.minElevM} – {district.maxElevM} m
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="relative border border-slate-200 dark:border-slate-800 rounded-lg p-3 bg-white dark:bg-slate-900">
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Perfil SRTM O→E (Umbral {floodCritElev.toFixed(0)} m)
+              </span>
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                ΔN: {profileLatOffsetKm >= 0 ? '+' : ''}
+                {profileLatOffsetKm.toFixed(1)} km
+              </span>
+            </div>
+
+            <div className="relative">
+              <svg
+                viewBox={`0 0 ${profileSvgWidth} ${profileSvgHeight}`}
+                className="w-full h-28 block cursor-crosshair"
+                aria-label="Perfil topográfico Oeste a Este (clic para inspeccionar)"
+                onClick={async (e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const svgX =
+                    ((e.clientX - rect.left) / rect.width) * profileSvgWidth;
+                  const minX = padX;
+                  const maxX = profileSvgWidth - 14;
+                  const ratio = Math.max(
+                    0,
+                    Math.min(1, (svgX - minX) / (maxX - minX))
+                  );
+                  const idxFloat = ratio * (crossSection.points.length - 1);
+                  const samplePt =
+                    crossSection.points[Math.round(idxFloat)] ??
+                    crossSection.points[0];
+                  if (!samplePt) return;
+
+                  setSelectedPoint({
+                    lat: samplePt.lat,
+                    lon: samplePt.lon,
+                    label: `Corte O→E (${samplePt.xKm >= 0 ? '+' : ''}${samplePt.xKm.toFixed(1)} km)`,
+                  });
+                  setClickPopupOpen(false);
+
+                  const real = await sampleRealTerrariumElevation(
+                    samplePt.lat,
+                    samplePt.lon,
+                    12
+                  );
+                  if (real) {
+                    setClickedRealSrtm({
+                      lat: samplePt.lat,
+                      lon: samplePt.lon,
+                      elevM: real.elevM,
+                      slopeDeg: real.slopeDeg,
+                    });
+                  }
+
+                  const ptElev = real ? real.elevM : samplePt.elev;
+                  const yNorm =
+                    (ptElev - minElevAxis) /
+                    Math.max(1, maxElevAxis - minElevAxis);
+                  const svgY =
+                    profileSvgHeight -
+                    padBottom -
+                    Math.max(0, Math.min(1, yNorm)) *
+                      (profileSvgHeight - padTop - padBottom);
+                  setProfilePopupAnchor({
+                    leftPct:
+                      ((minX + ratio * (maxX - minX)) / profileSvgWidth) * 100,
+                    topPct: (svgY / profileSvgHeight) * 100,
+                  });
+                }}
+              >
+                {elevTicks.map((elevTick) => {
+                  const y =
+                    profileSvgHeight -
+                    padBottom -
+                    ((elevTick - minElevAxis) /
+                      Math.max(1, maxElevAxis - minElevAxis)) *
+                      (profileSvgHeight - padTop - padBottom);
+                  return (
+                    <g key={elevTick}>
+                      <line
+                        x1={padX}
+                        y1={y}
+                        x2={profileSvgWidth - 14}
+                        y2={y}
+                        className="stroke-slate-200 dark:stroke-slate-800"
+                        strokeWidth="1"
+                      />
+                      <text
+                        x={padX - 6}
+                        y={y + 3.5}
+                        textAnchor="end"
+                        className="fill-slate-400 dark:fill-slate-500 text-[10px] font-mono"
+                      >
+                        {elevTick}m
+                      </text>
+                    </g>
+                  );
+                })}
+
+                <line
+                  x1={padX}
+                  y1={floodLineY}
+                  x2={profileSvgWidth - 14}
+                  y2={floodLineY}
+                  stroke="#dc2626"
+                  strokeWidth="1"
+                  strokeDasharray="4 3"
+                />
+
+                <path d={profileAreaPath} fill="rgba(2, 132, 199, 0.16)" />
+                <path
+                  d={profilePath}
+                  fill="none"
+                  stroke="#0ea5e9"
+                  strokeWidth="2.2"
+                />
+
+                {profilePopupAnchor && (
+                  <circle
+                    cx={(profilePopupAnchor.leftPct / 100) * profileSvgWidth}
+                    cy={(profilePopupAnchor.topPct / 100) * profileSvgHeight}
+                    r="4"
+                    fill="#0ea5e9"
+                    stroke="#ffffff"
+                    strokeWidth="1.5"
+                  />
+                )}
+
+                <text
+                  x={padX}
+                  y={profileSvgHeight - 6}
+                  className="fill-slate-500 dark:fill-slate-400 text-[10px] font-mono"
+                >
+                  -{crossSection.halfSpan.toFixed(1)} km (O)
+                </text>
+                <text
+                  x={profileSvgWidth - 14}
+                  y={profileSvgHeight - 6}
+                  textAnchor="end"
+                  className="fill-slate-500 dark:fill-slate-400 text-[10px] font-mono"
+                >
+                  +{crossSection.halfSpan.toFixed(1)} km (E)
+                </text>
+              </svg>
+
+              {profilePopupAnchor && (
+                <div
+                  role="dialog"
+                  aria-label="Detalle del punto en el perfil topográfico"
+                  style={{
+                    left: `${Math.max(16, Math.min(84, profilePopupAnchor.leftPct))}%`,
+                    top: `${Math.max(8, Math.min(92, profilePopupAnchor.topPct))}%`,
+                  }}
+                  className="absolute z-30 w-64 bg-white/98 dark:bg-slate-900/95 backdrop-blur-xs border border-slate-300 dark:border-slate-700 shadow-xl rounded-lg p-2.5 text-[11px] -translate-x-1/2 -translate-y-[calc(100%+10px)]"
+                >
+                  <div className="flex items-start justify-between gap-2 pb-1.5 mb-1.5 border-b border-slate-200 dark:border-slate-800">
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                        {selectedPoint.label}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                        {selectedPoint.lat.toFixed(4)},{' '}
+                        {selectedPoint.lon.toFixed(4)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setProfilePopupAnchor(null)}
+                      aria-label="Cerrar detalle de perfil"
+                      className="p-0.5 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="space-y-1 text-[10px]">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-400">
+                        Altitud:
+                      </span>
+                      <strong className="font-mono text-slate-900 dark:text-slate-100">
+                        {clickedInspection.elev.toFixed(1)} m (
+                        {clickedInspection.slope.toFixed(1)}°)
+                      </strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-400">
+                        Crecida s/cota:
+                      </span>
+                      <strong className="font-mono text-sky-700 dark:text-sky-400">
+                        {clickedInspection.risk.heightAboveRiverM >= 0
+                          ? '+'
+                          : ''}
+                        {clickedInspection.risk.heightAboveRiverM.toFixed(1)} m
+                      </strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-400">
+                        Riesgo IRI:
+                      </span>
+                      <strong
+                        className="font-mono"
+                        style={{color: clickedInspection.risk.color}}
+                      >
+                        {clickedInspection.risk.iriScore}/100 (
+                        {clickedInspection.risk.level})
+                      </strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-400">
+                        Cauce actual:
+                      </span>
+                      <strong className="font-mono text-slate-900 dark:text-slate-100">
+                        {liveHydro?.glofasDischargeM3s != null
+                          ? `${Math.round(liveHydro.glofasDischargeM3s).toLocaleString('es-PY')} m³/s`
+                          : 'Sincronizando...'}
+                      </strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-400">
+                        Población en riesgo:
+                      </span>
+                      <strong className="font-mono text-slate-900 dark:text-slate-100">
+                        {clickedInspection.nearbyAtRiskUnits > 0
+                          ? `~${clickedInspection.estimatedPopAtRisk.toLocaleString('es-PY')} hab.`
+                          : '0 hab. en riesgo'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-1 flex items-center gap-3">
+              <label
+                htmlFor="transect-slider"
+                className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap"
+              >
+                Desplazar corte N/S:
+              </label>
+              <input
+                id="transect-slider"
+                type="range"
+                min={(-maxNsOffsetKm).toFixed(1)}
+                max={maxNsOffsetKm.toFixed(1)}
+                step="0.3"
+                value={profileLatOffsetKm}
+                onChange={(e) =>
+                  setProfileLatOffsetKm(parseFloat(e.target.value))
+                }
+                className="w-full accent-sky-600 cursor-pointer"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
