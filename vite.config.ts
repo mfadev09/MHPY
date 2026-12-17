@@ -5,10 +5,15 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
-  const repoName = process.env.GITHUB_REPOSITORY?.split('/')[1];
+  const [owner, repoName] = (process.env.GITHUB_REPOSITORY ?? '').split('/');
+  const isUserPagesRepo =
+    Boolean(owner && repoName) &&
+    repoName.toLowerCase() === `${owner.toLowerCase()}.github.io`;
   const base =
     process.env.VITE_BASE_PATH ||
-    (process.env.GITHUB_ACTIONS && repoName ? `/${repoName}/` : '/');
+    (process.env.GITHUB_ACTIONS && repoName && !isUserPagesRepo
+      ? `/${repoName}/`
+      : '/');
 
   return {
     base,
@@ -30,6 +35,13 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+          if (process.env.GITHUB_ACTIONS === 'true') {
+            const indexHtml = path.join(distDir, 'index.html');
+            const notFoundHtml = path.join(distDir, '404.html');
+            if (fs.existsSync(indexHtml)) {
+              fs.copyFileSync(indexHtml, notFoundHtml);
+            }
           }
         },
       },
