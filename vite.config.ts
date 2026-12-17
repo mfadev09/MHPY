@@ -5,13 +5,17 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
-  const [owner, repoName] = (process.env.GITHUB_REPOSITORY ?? '').split('/');
+  const [owner, repoName] = (
+    process.env.GITHUB_REPOSITORY ?? 'mfadev09/Monitor-Hidrico-Paraguay'
+  ).split('/');
   const isUserPagesRepo =
     Boolean(owner && repoName) &&
     repoName.toLowerCase() === `${owner.toLowerCase()}.github.io`;
+  const isGitHubPagesBuild =
+    process.env.GITHUB_ACTIONS === 'true' && process.env.RENDER !== 'true';
   const base =
     process.env.VITE_BASE_PATH ||
-    (process.env.GITHUB_ACTIONS && repoName && !isUserPagesRepo
+    (isGitHubPagesBuild && repoName && !isUserPagesRepo
       ? `/${repoName}/`
       : '/');
 
@@ -36,12 +40,13 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
-          if (process.env.GITHUB_ACTIONS === 'true') {
+          if (isGitHubPagesBuild && fs.existsSync(distDir)) {
             const indexHtml = path.join(distDir, 'index.html');
             const notFoundHtml = path.join(distDir, '404.html');
             if (fs.existsSync(indexHtml)) {
               fs.copyFileSync(indexHtml, notFoundHtml);
             }
+            fs.writeFileSync(path.join(distDir, '.nojekyll'), '');
           }
         },
       },
