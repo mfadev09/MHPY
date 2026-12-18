@@ -26,11 +26,28 @@ export interface DemSpatialGrid extends DemZoneMask {
 export type HydraulicCellState = 0 | 1 | 2 | 3;
 // 0 = dry / out of DEM, 1 = normal channel, 2 = connected flood, 3 = isolated depression
 
+export interface HydraulicFloodBfsOptions {
+  /** Optional spatially varying water surface elevation (m s.n.m.) for river slope interpolation */
+  targetLevelAt?: (lat: number, lon: number) => number;
+  /** Optional rasterized coastal defense crest elevation (m s.n.m.; NaN = no barrier) */
+  defenseBarrierArr?: Float32Array | null;
+  /** Compute fast HAND (Height Above Nearest Drainage) proxy for pluvial risk (default: true) */
+  computeHand?: boolean;
+}
+
 export interface HydraulicFloodBfsResult {
   grid: DemSpatialGrid;
   targetWaterLevelM: number;
   normalChannelLevelM: number;
   stateArr: Uint8Array;
+  /** Per-cell target water level (m) when slope interpolation is active; null for flat plane */
+  targetLevelArr: Float32Array | null;
+  /** Height Above Nearest Drainage proxy (m), NaN when unavailable */
+  handArr: Float32Array | null;
+  /** % of valid district cells with HAND <= 2.5 m and slope <= 6° (pluvial exposure proxy) */
+  pluvialHotspotPct: number;
+  slopeActive: boolean;
+  defenseCellsCount: number;
   seedCount: number;
   connectedSurgeDistrictKm2: number;
   connectedSurgeBuffer5kmKm2: number;
@@ -47,6 +64,201 @@ export interface HydraulicFloodBfsResult {
 
 const DX8 = [-1, 0, 1, -1, 1, -1, 0, 1];
 const DY8 = [-1, -1, -1, 0, 0, 1, 1, 1];
+
+/**
+ * Fast 4-pass chamfer approximation of Height Above Nearest Drainage (HAND).
+ * Seeds drainage cells from the main river channel plus local valley concavities
+ * so upland/pluvial cities (San Lorenzo, Luque, Fernando, CDE, Villarrica) get
+ * meaningful arroyo-proximity heights even above main river datum.
+ */
+function computeHandProxyGrid(
+  grid: DemSpatialGrid,
+  normalChannelLevelM: number,
+  extraSeedCoords: Array<{lat: number; lon: number}>
+): {handArr: Float32Array; pluvialHotspotPct: number} {
+  const {cols, rows, west, south, dLon, dLat, elevArr, slopeArr, zoneArr} = grid;
+  const total = cols * rows;
+  const handArr = new Float32Array(total);
+  handArr.fill(Number.NaN);
+
+  if (grid.validDemZoneCells === 0) {
+    return {handArr, pluvialHotspotPct: 0};
+  }
+
+  const distArr = new Float32Array(total);
+  distArr.fill(1e9);
+  const drainElevArr = new Float32Array(total);
+  drainElevArr.fill(Number.NaN);
+
+  let drainCount = 0;
+
+  // Seed 1: cells at/below normal channel level
+  for (let i = 0; i < total; i++) {
+    const e = elevArr[i];
+    if (Number.isNaN(e)) continue;
+    if (e <= normalChannelLevelM) {
+      distArr[i] = 0;
+      drainElevArr[i] = e;
+      drainCount++;
+    }
+  }
+
+  // Seed 2: local valley floor concavities (arroyo proxy in upland/urban districts)
+  for (let gy = 1; gy < rows - 1; gy++) {
+    const rowOff = gy * cols;
+    for (let gx = 1; gx < cols - 1; gx++) {
+      const idx = rowOff + gx;
+      if (distArr[idx] === 0) continue;
+      const e = elevArr[idx];
+      if (Number.isNaN(e)) continue;
+      const eN = elevArr[idx - cols];
+      const eS = elevArr[idx + cols];
+      const eW = elevArr[idx - 1];
+      const eE = elevArr[idx + 1];
+      if (
+        Number.isNaN(eN) ||
+        Number.isNaN(eS) ||
+        Number.isNaN(eW) ||
+        Number.isNaN(eE)
+      ) {
+        continue;
+      }
+      const mean4 = (eN + eS + eW + eE) * 0.25;
+      const lowerAxes =
+        (e <= eN && e <= eS ? 1 : 0) +
+        (e <= eW && e <= eE ? 1 : 0) +
+        (e <= elevArr[idx - cols - 1] && e <= elevArr[idx + cols + 1] ? 1 : 0) +
+        (e <= elevArr[idx - cols + 1] && e <= elevArr[idx + cols - 1] ? 1 : 0);
+
+      // Require clear concavity drop so flat plateaus aren't misclassified as arroyos
+      if (lowerAxes >= 2 && mean4 - e >= 0.35 && slopeArr[idx] <= 8.5) {
+        distArr[idx] = 0;
+        drainElevArr[idx] = e;
+        drainCount++;
+      }
+    }
+  }
+
+  // Seed 3: local thalweg around explicit seeds
+  for (const pt of extraSeedCoords) {
+    const gx0 = Math.floor((pt.lon - west) / dLon);
+    const gy0 = Math.floor((pt.lat - south) / dLat);
+    if (gx0 < 0 || gx0 >= cols || gy0 < 0 || gy0 >= rows) continue;
+    let bestIdx = -1;
+    let bestElev = Infinity;
+    for (let dy = -3; dy <= 3; dy++) {
+      const ny = gy0 + dy;
+      if (ny < 0 || ny >= rows) continue;
+      for (let dx = -3; dx <= 3; dx++) {
+        const nx = gx0 + dx;
+        if (nx < 0 || nx >= cols) continue;
+        const nIdx = ny * cols + nx;
+        const e = elevArr[nIdx];
+        if (!Number.isNaN(e) && e < bestElev) {
+          bestElev = e;
+          bestIdx = nIdx;
+        }
+      }
+    }
+    if (bestIdx !== -1) {
+      distArr[bestIdx] = 0;
+      drainElevArr[bestIdx] = bestElev;
+      drainCount++;
+    }
+  }
+
+  // Fallback if terrain is completely uniform: lowest zone cell
+  if (drainCount === 0) {
+    let minIdx = -1;
+    let minE = Infinity;
+    for (let i = 0; i < total; i++) {
+      if (zoneArr[i] === 0) continue;
+      const e = elevArr[i];
+      if (!Number.isNaN(e) && e < minE) {
+        minE = e;
+        minIdx = i;
+      }
+    }
+    if (minIdx !== -1) {
+      distArr[minIdx] = 0;
+      drainElevArr[minIdx] = minE;
+    }
+  }
+
+  const relax = (idx: number, nIdx: number, stepCost: number) => {
+    const cand = distArr[nIdx] + stepCost;
+    if (cand < distArr[idx] && !Number.isNaN(drainElevArr[nIdx])) {
+      distArr[idx] = cand;
+      drainElevArr[idx] = drainElevArr[nIdx];
+    }
+  };
+
+  // Pass 1: Top-Left -> Bottom-Right
+  for (let gy = 0; gy < rows; gy++) {
+    const rowOff = gy * cols;
+    for (let gx = 0; gx < cols; gx++) {
+      const idx = rowOff + gx;
+      if (distArr[idx] === 0) continue;
+      if (gx > 0) relax(idx, idx - 1, 1);
+      if (gy > 0) {
+        relax(idx, idx - cols, 1);
+        if (gx > 0) relax(idx, idx - cols - 1, 1.414);
+        if (gx < cols - 1) relax(idx, idx - cols + 1, 1.414);
+      }
+    }
+  }
+
+  // Pass 2: Bottom-Right -> Top-Left
+  for (let gy = rows - 1; gy >= 0; gy--) {
+    const rowOff = gy * cols;
+    for (let gx = cols - 1; gx >= 0; gx--) {
+      const idx = rowOff + gx;
+      if (distArr[idx] === 0) continue;
+      if (gx < cols - 1) relax(idx, idx + 1, 1);
+      if (gy < rows - 1) {
+        relax(idx, idx + cols, 1);
+        if (gx < cols - 1) relax(idx, idx + cols + 1, 1.414);
+        if (gx > 0) relax(idx, idx + cols - 1, 1.414);
+      }
+    }
+  }
+
+  // Pass 3: Top-Right -> Bottom-Left (reduces diagonal anisotropy)
+  for (let gy = 0; gy < rows; gy++) {
+    const rowOff = gy * cols;
+    for (let gx = cols - 1; gx >= 0; gx--) {
+      const idx = rowOff + gx;
+      if (distArr[idx] === 0) continue;
+      if (gx < cols - 1) relax(idx, idx + 1, 1);
+      if (gy > 0) {
+        relax(idx, idx - cols, 1);
+        if (gx < cols - 1) relax(idx, idx - cols + 1, 1.414);
+      }
+    }
+  }
+
+  let districtValid = 0;
+  let districtHotspot = 0;
+  for (let i = 0; i < total; i++) {
+    const e = elevArr[i];
+    const dElev = drainElevArr[i];
+    if (Number.isNaN(e) || Number.isNaN(dElev)) continue;
+    const hand = Math.max(0, e - dElev);
+    handArr[i] = hand;
+    if (zoneArr[i] === 1) {
+      districtValid++;
+      if (hand <= 2.5 && slopeArr[i] <= 6.0) {
+        districtHotspot++;
+      }
+    }
+  }
+
+  return {
+    handArr,
+    pluvialHotspotPct:
+      districtValid > 0 ? Math.round((districtHotspot / districtValid) * 100) : 0,
+  };
+}
 
 export function buildDemZoneMask(
   buffer5kmBbox: [number, number, number, number],
@@ -177,7 +389,8 @@ export function runHydraulicFloodBfs(
   grid: DemSpatialGrid,
   targetWaterLevelM: number,
   normalChannelLevelM: number,
-  extraSeedCoords: Array<{lat: number; lon: number}> = []
+  extraSeedCoords: Array<{lat: number; lon: number}> = [],
+  options: HydraulicFloodBfsOptions = {}
 ): HydraulicFloodBfsResult {
   const {cols, rows, west, south, dLon, dLat, zoneArr, elevArr, slopeArr, cellAreaKm2Arr} =
     grid;
@@ -185,6 +398,42 @@ export function runHydraulicFloodBfs(
   const stateArr = new Uint8Array(total);
   const visited = new Uint8Array(total);
   const queue = new Int32Array(total);
+
+  const slopeFn = options.targetLevelAt;
+  const slopeActive = Boolean(slopeFn);
+  const targetLevelArr = slopeFn ? new Float32Array(total) : null;
+  if (slopeFn && targetLevelArr) {
+    for (let gy = 0; gy < rows; gy++) {
+      const lat = south + (gy + 0.5) * dLat;
+      const rowOff = gy * cols;
+      // Evaluate river slope once per row when lon isn't required (lon passed accurately at midpoint)
+      const level = slopeFn(lat, west + (cols * 0.5) * dLon);
+      for (let gx = 0; gx < cols; gx++) {
+        targetLevelArr[rowOff + gx] = level;
+      }
+    }
+  }
+
+  const barrierArr =
+    options.defenseBarrierArr && options.defenseBarrierArr.length === total
+      ? options.defenseBarrierArr
+      : null;
+
+  let defenseCellsCount = 0;
+  if (barrierArr) {
+    for (let i = 0; i < total; i++) {
+      if (!Number.isNaN(barrierArr[i])) defenseCellsCount++;
+    }
+  }
+
+  const cellTarget = (idx: number) =>
+    targetLevelArr ? targetLevelArr[idx] : targetWaterLevelM;
+
+  const isBlockedByDefense = (idx: number, localTarget: number) => {
+    if (!barrierArr) return false;
+    const crest = barrierArr[idx];
+    return !Number.isNaN(crest) && localTarget < crest;
+  };
 
   let head = 0;
   let tail = 0;
@@ -194,7 +443,9 @@ export function runHydraulicFloodBfs(
   for (let i = 0; i < total; i++) {
     const elev = elevArr[i];
     if (Number.isNaN(elev)) continue;
-    if (elev <= normalChannelLevelM && elev <= targetWaterLevelM) {
+    const localTarget = cellTarget(i);
+    const localChannel = normalChannelLevelM + (localTarget - targetWaterLevelM);
+    if (elev <= localChannel && elev <= localTarget && !isBlockedByDefense(i, localTarget)) {
       visited[i] = 1;
       stateArr[i] = 1;
       queue[tail++] = i;
@@ -224,30 +475,41 @@ export function runHydraulicFloodBfs(
         }
       }
     }
-    if (bestIdx !== -1 && bestElev <= targetWaterLevelM && visited[bestIdx] === 0) {
-      visited[bestIdx] = 1;
-      stateArr[bestIdx] = bestElev <= normalChannelLevelM ? 1 : 2;
-      queue[tail++] = bestIdx;
-      seedCount++;
+    if (bestIdx !== -1 && visited[bestIdx] === 0) {
+      const localTarget = cellTarget(bestIdx);
+      const localChannel = normalChannelLevelM + (localTarget - targetWaterLevelM);
+      if (bestElev <= localTarget && !isBlockedByDefense(bestIdx, localTarget)) {
+        visited[bestIdx] = 1;
+        stateArr[bestIdx] = bestElev <= localChannel ? 1 : 2;
+        queue[tail++] = bestIdx;
+        seedCount++;
+      }
     }
   }
 
-  // 3. Safeguard for upland/arroyo districts where SRTM floor is slightly above datum
-  if (seedCount < 3 && grid.validDemZoneCells > 0) {
-    const fallbackCap = Math.min(targetWaterLevelM, grid.minValidElevM + 1.5);
+  // 3. Automatic thalweg seeding for all 30 districts where datum floor sits slightly above riverBaselineM
+  if (seedCount < 6 && grid.validDemZoneCells > 0) {
+    const fallbackCap = Math.min(targetWaterLevelM, grid.minValidElevM + 1.8);
     for (let i = 0; i < total; i++) {
       if (zoneArr[i] === 0) continue;
       const elev = elevArr[i];
-      if (!Number.isNaN(elev) && elev <= fallbackCap && visited[i] === 0) {
+      const localTarget = cellTarget(i);
+      const localChannel = normalChannelLevelM + (localTarget - targetWaterLevelM);
+      if (
+        !Number.isNaN(elev) &&
+        elev <= Math.min(fallbackCap, localTarget) &&
+        visited[i] === 0 &&
+        !isBlockedByDefense(i, localTarget)
+      ) {
         visited[i] = 1;
-        stateArr[i] = elev <= normalChannelLevelM ? 1 : 2;
+        stateArr[i] = elev <= localChannel ? 1 : 2;
         queue[tail++] = i;
         seedCount++;
       }
     }
   }
 
-  // 4. 8-connected BFS hydraulic flood propagation through cells <= targetWaterLevelM
+  // 4. 8-connected BFS hydraulic flood propagation through cells <= localTarget (respecting defenses)
   while (head < tail) {
     const idx = queue[head++];
     const gx = idx % cols;
@@ -261,10 +523,14 @@ export function runHydraulicFloodBfs(
       if (visited[nIdx] === 1) continue;
 
       const elev = elevArr[nIdx];
-      if (Number.isNaN(elev) || elev > targetWaterLevelM) continue;
+      if (Number.isNaN(elev)) continue;
+      const localTarget = cellTarget(nIdx);
+      if (elev > localTarget) continue;
+      if (isBlockedByDefense(nIdx, localTarget)) continue;
 
+      const localChannel = normalChannelLevelM + (localTarget - targetWaterLevelM);
       visited[nIdx] = 1;
-      stateArr[nIdx] = elev <= normalChannelLevelM ? 1 : 2;
+      stateArr[nIdx] = elev <= localChannel ? 1 : 2;
       queue[tail++] = nIdx;
     }
   }
@@ -286,8 +552,10 @@ export function runHydraulicFloodBfs(
       if (zone === 0) continue;
 
       const elev = elevArr[idx];
-      if (Number.isNaN(elev) || elev > targetWaterLevelM) continue;
+      const localTarget = cellTarget(idx);
+      if (Number.isNaN(elev) || elev > localTarget) continue;
 
+      const localChannel = normalChannelLevelM + (localTarget - targetWaterLevelM);
       const isGentle = slopeArr[idx] <= 10.0;
       const st = stateArr[idx];
 
@@ -299,7 +567,7 @@ export function runHydraulicFloodBfs(
           if (zone === 1) connectedSurgeDistrictKm2 += cellArea;
           else connectedSurgeBuffer5kmKm2 += cellArea;
         }
-      } else if (elev > normalChannelLevelM && isGentle) {
+      } else if (elev > localChannel && isGentle) {
         stateArr[idx] = 3;
         if (zone === 1) isolatedDistrictKm2 += cellArea;
         else isolatedBuffer5kmKm2 += cellArea;
@@ -307,11 +575,25 @@ export function runHydraulicFloodBfs(
     }
   }
 
+  // 6. Optional HAND proxy for urban/pluvial drainage risk
+  let handArr: Float32Array | null = null;
+  let pluvialHotspotPct = 0;
+  if (options.computeHand !== false && grid.validDemZoneCells > 0) {
+    const handRes = computeHandProxyGrid(grid, normalChannelLevelM, extraSeedCoords);
+    handArr = handRes.handArr;
+    pluvialHotspotPct = handRes.pluvialHotspotPct;
+  }
+
   return {
     grid,
     targetWaterLevelM,
     normalChannelLevelM,
     stateArr,
+    targetLevelArr,
+    handArr,
+    pluvialHotspotPct,
+    slopeActive,
+    defenseCellsCount,
     seedCount,
     connectedSurgeDistrictKm2,
     connectedSurgeBuffer5kmKm2,
@@ -339,11 +621,13 @@ export function sampleHydraulicBfsAtLatLon(
   state: HydraulicCellState;
   elevM: number;
   depthM: number;
+  localTargetM: number;
+  handM: number | null;
   connected: boolean;
   isIsolatedDepression: boolean;
 } | null {
   if (!bfs || !bfs.realDemReady) return null;
-  const {grid, stateArr, targetWaterLevelM} = bfs;
+  const {grid, stateArr, targetWaterLevelM, targetLevelArr, handArr} = bfs;
   const gx = Math.floor((lon - grid.west) / grid.dLon);
   const gy = Math.floor((lat - grid.south) / grid.dLat);
   if (gx < 0 || gx >= grid.cols || gy < 0 || gy >= grid.rows) return null;
@@ -352,15 +636,20 @@ export function sampleHydraulicBfsAtLatLon(
   const elevM = grid.elevArr[idx];
   if (Number.isNaN(elevM)) return null;
 
+  const localTargetM = targetLevelArr ? targetLevelArr[idx] : targetWaterLevelM;
   const state = stateArr[idx] as HydraulicCellState;
   const connected = state === 1 || state === 2;
   const isIsolatedDepression = state === 3;
-  const depthM = connected ? Math.max(0, targetWaterLevelM - elevM) : 0;
+  const depthM = connected ? Math.max(0, localTargetM - elevM) : 0;
+  const rawHand = handArr ? handArr[idx] : Number.NaN;
+  const handM = Number.isNaN(rawHand) ? null : rawHand;
 
   return {
     state,
     elevM,
     depthM,
+    localTargetM,
+    handM,
     connected,
     isIsolatedDepression,
   };

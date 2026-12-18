@@ -22,6 +22,7 @@ export interface DmhStationReading {
   code: string;
   gaugeZeroMsnm: number | null;
   gaugeZeroSource?: string;
+  datumVerified?: boolean;
   estimatedWaterMsnm: number | null;
   alertStatus: 'Crítico' | 'Alerta' | 'Normal' | 'Bajo';
 }
@@ -133,8 +134,9 @@ function parseDmhHtml(html: string): DmhStationReading[] {
       const meta = KNOWN_STATION_META[key];
       const gaugeZeroMsnm = meta ? meta.gaugeZeroMsnm : null;
       const gaugeZeroSource = meta
-        ? (meta.gaugeZeroSource ?? 'Referencia DMH')
+        ? (meta.gaugeZeroSource ?? 'Referencia DMH (provisoria)')
         : undefined;
+      const datumVerified = Boolean(meta?.gaugeZeroSource?.includes('CEMIT/UNA'));
       const estimatedWaterMsnm =
         gaugeZeroMsnm !== null && levelM !== null
           ? Number((gaugeZeroMsnm + levelM).toFixed(2))
@@ -161,6 +163,7 @@ function parseDmhHtml(html: string): DmhStationReading[] {
         code,
         gaugeZeroMsnm,
         gaugeZeroSource,
+        datumVerified,
         estimatedWaterMsnm,
         alertStatus,
       });
@@ -2034,6 +2037,7 @@ async function startServer() {
 
   interface S2WaterScenesPayload {
     source: string;
+    baselineMode: 'recent' | 'seasonal';
     baselineWindowLabel: string;
     baselineDate: string | null;
     baselineCloudPct: number | null;
@@ -2291,7 +2295,9 @@ async function startServer() {
 
     const lat = Number(latRaw.toFixed(2));
     const lon = Number(lonRaw.toFixed(2));
-    const cacheKey = `v6:${lat},${lon}`;
+    const baselineMode: 'recent' | 'seasonal' =
+      req.query.baseline === 'seasonal' ? 'seasonal' : 'recent';
+    const cacheKey = `v7:${baselineMode}:${lat},${lon}`;
     const now = Date.now();
     const hit = s2ScenesCache.get(cacheKey);
     if (hit && now - hit.fetchedAt < S2_SCENES_TTL_MS) {
@@ -2309,6 +2315,12 @@ async function startServer() {
     const nowDate = new Date();
     const base12mStart = new Date(nowDate);
     base12mStart.setUTCMonth(base12mStart.getUTCMonth() - 12);
+    const base14mStart = new Date(nowDate);
+    base14mStart.setUTCMonth(base14mStart.getUTCMonth() - 14);
+    const seasonalStart = new Date(nowDate);
+    seasonalStart.setUTCMonth(seasonalStart.getUTCMonth() - 10);
+    const seasonalEnd = new Date(nowDate);
+    seasonalEnd.setUTCMonth(seasonalEnd.getUTCMonth() - 4);
     const minus50d = new Date(now - 50 * 24 * 60 * 60 * 1000);
     const minus12d = new Date(now - 12 * 24 * 60 * 60 * 1000);
     const minus35d = new Date(now - 35 * 24 * 60 * 60 * 1000);
@@ -2316,18 +2328,29 @@ async function startServer() {
     const minus45d = new Date(now - 45 * 24 * 60 * 60 * 1000);
     const curStart = new Date(now - 25 * 24 * 60 * 60 * 1000);
 
-    const s2BasePreferredRange = `${minus50d.toISOString()}/${minus12d.toISOString()}`;
+    const s2BasePreferredRange =
+      baselineMode === 'seasonal'
+        ? `${seasonalStart.toISOString()}/${seasonalEnd.toISOString()}`
+        : `${minus50d.toISOString()}/${minus12d.toISOString()}`;
     const s2CurRange = `${curStart.toISOString()}/${nowDate.toISOString()}`;
-    const s1PreEventRange = `${minus35d.toISOString()}/${minus4d.toISOString()}`;
+    const s1PreEventRange =
+      baselineMode === 'seasonal'
+        ? `${seasonalStart.toISOString()}/${seasonalEnd.toISOString()}`
+        : `${minus35d.toISOString()}/${minus4d.toISOString()}`;
     const s1CurRange = `${curStart.toISOString()}/${nowDate.toISOString()}`;
 
     let [baseItems, curItems, fallbackClearCurItems, s1CurItems, s1BaseItems, jrcItems] =
       await Promise.all([
-        searchPcSentinel2Scenes(bbox, s2BasePreferredRange, 22, false),
+        searchPcSentinel2Scenes(
+          bbox,
+          s2BasePreferredRange,
+          baselineMode === 'seasonal' ? 15 : 22,
+          false
+        ),
         searchPcSentinel2Scenes(bbox, s2CurRange, 48, true),
         searchPcSentinel2Scenes(bbox, s2CurRange, 15, true),
         searchPcSentinel1RtcScenes(bbox, s1CurRange, true),
-        searchPcSentinel1RtcScenes(bbox, s1PreEventRange, true),
+        searchPcSentinel1RtcScenes(bbox, s1PreEventRange, baselineMode !== 'seasonal'),
         searchPcJrcGswItems(bbox),
       ]);
 
@@ -2336,12 +2359,15 @@ async function startServer() {
       (item) => !s1CurDateStr || item.datetime.slice(0, 10) !== s1CurDateStr
     );
 
-    // Fallbacks within the -12m rolling baseline window and wider current window
+    // Fallbacks within the rolling baseline window and wider current window
     const fallbackFetches: Array<Promise<void>> = [];
     if (baseItems.length === 0) {
-      const full12mRange = `${base12mStart.toISOString()}/${minus50d.toISOString()}`;
+      const fallbackBaseRange =
+        baselineMode === 'seasonal'
+          ? `${base14mStart.toISOString()}/${minus50d.toISOString()}`
+          : `${base12mStart.toISOString()}/${minus50d.toISOString()}`;
       fallbackFetches.push(
-        searchPcSentinel2Scenes(bbox, full12mRange, 35, false).then((items) => {
+        searchPcSentinel2Scenes(bbox, fallbackBaseRange, 35, false).then((items) => {
           baseItems = items;
         })
       );
@@ -2363,13 +2389,15 @@ async function startServer() {
       );
     }
     if (s1BaseItems.length === 0) {
-      const full12mS1Range = `${base12mStart.toISOString()}/${minus35d.toISOString()}`;
+      const full12mS1Range = `${base14mStart.toISOString()}/${minus35d.toISOString()}`;
       fallbackFetches.push(
-        searchPcSentinel1RtcScenes(bbox, full12mS1Range, true).then((items) => {
-          s1BaseItems = items.filter(
-            (item) => !s1CurDateStr || item.datetime.slice(0, 10) !== s1CurDateStr
-          );
-        })
+        searchPcSentinel1RtcScenes(bbox, full12mS1Range, baselineMode !== 'seasonal').then(
+          (items) => {
+            s1BaseItems = items.filter(
+              (item) => !s1CurDateStr || item.datetime.slice(0, 10) !== s1CurDateStr
+            );
+          }
+        )
       );
     }
     if (fallbackFetches.length > 0) {
@@ -2420,7 +2448,11 @@ async function startServer() {
     const payload: S2WaterScenesPayload = {
       source:
         'Copernicus Sentinel-2 L2A (MNDWI/AWEIsh/NDWI + QA SCL), Sentinel-1 RTC (VV/VH · SDWI log) & JRC GSW (1984–2021)',
-      baselineWindowLabel: 'Pre-crecida (Nov/Dic 2026) + JRC permanente',
+      baselineMode,
+      baselineWindowLabel:
+        baselineMode === 'seasonal'
+          ? 'Estacional seca (-10 a -4 meses) + JRC permanente'
+          : 'Pre-crecida reciente (~12–50 d) + JRC permanente',
       baselineDate: baseDate,
       baselineCloudPct: baseCloud,
       baselineItems: baseItems,
@@ -3958,41 +3990,56 @@ async function startServer() {
     url.searchParams.set('forecast_days', '3');
     url.searchParams.set('timezone', 'America/Asuncion');
 
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10000);
-    try {
-      const resp = await fetch(url.toString(), {
-        signal: ctrl.signal,
-        headers: {'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0'},
-      });
-      if (!resp.ok) return [];
-      const json = (await resp.json()) as {
-        hourly?: {
-          time?: string[];
-          precipitation?: Array<number | null>;
-          rain?: Array<number | null>;
-          precipitation_probability?: Array<number | null>;
+    const ctrlTimeoutMs = 14000;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), ctrlTimeoutMs);
+      try {
+        const resp = await fetch(url.toString(), {
+          signal: ctrl.signal,
+          headers: {'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0'},
+        });
+        if (!resp.ok) {
+          if (attempt === 0 && (resp.status >= 500 || resp.status === 429)) {
+            await new Promise((r) => setTimeout(r, 450));
+            continue;
+          }
+          return hit ? hit.hourly : [];
+        }
+        const json = (await resp.json()) as {
+          hourly?: {
+            time?: string[];
+            precipitation?: Array<number | null>;
+            rain?: Array<number | null>;
+            precipitation_probability?: Array<number | null>;
+          };
         };
-      };
-      const times = json.hourly?.time ?? [];
-      const precips = json.hourly?.precipitation ?? [];
-      const rains = json.hourly?.rain ?? [];
-      const probs = json.hourly?.precipitation_probability ?? [];
+        const times = json.hourly?.time ?? [];
+        const precips = json.hourly?.precipitation ?? [];
+        const rains = json.hourly?.rain ?? [];
+        const probs = json.hourly?.precipitation_probability ?? [];
 
-      const hourly = times.map((t, idx) => ({
-        timeIso: t,
-        precipMmH: Number((precips[idx] ?? 0).toFixed(2)),
-        rainMmH: Number((rains[idx] ?? precips[idx] ?? 0).toFixed(2)),
-        probPct: Math.round(probs[idx] ?? 0),
-      }));
+        const hourly = times.map((t, idx) => ({
+          timeIso: t,
+          precipMmH: Number((precips[idx] ?? 0).toFixed(2)),
+          rainMmH: Number((rains[idx] ?? precips[idx] ?? 0).toFixed(2)),
+          probPct: Math.round(probs[idx] ?? 0),
+        }));
 
-      rainForecastCache.set(key, {fetchedAt: now, hourly});
-      return hourly;
-    } catch {
-      return [];
-    } finally {
-      clearTimeout(timer);
+        if (hourly.length > 0) {
+          rainForecastCache.set(key, {fetchedAt: now, hourly});
+          return hourly;
+        }
+      } catch {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    return hit ? hit.hourly : [];
   }
 
   interface NasaPowerRainSummary {
@@ -4214,17 +4261,44 @@ async function startServer() {
         0
       );
 
+      // Check whether the active DMH advisory explicitly lists this district's department
+      let advisoryCoversDistrict: boolean | null = null;
+      if (bundle.advisory?.active && bundle.advisory.detail) {
+        const normDetail = normalizeText(bundle.advisory.detail);
+        const deptsMatch = normDetail.match(
+          /departamentos afectados:\s*([^\.]+)/
+        );
+        if (deptsMatch) {
+          const affectedClause = deptsMatch[1];
+          const checks =
+            normDept === 'capital' || normDept === 'asuncion'
+              ? ['capital', 'asuncion', 'central']
+              : [normDept].filter(Boolean);
+          advisoryCoversDistrict = checks.some((alias) =>
+            affectedClause.includes(alias)
+          );
+        }
+      }
+
+      const forecastAvailable = upcoming48h.length > 0;
+
       res.json({
         source: 'DMH / DINAC Paraguay (EMAs + Precipitación Automática + Avisos), Pronóstico Horario & NASA POWER GPM',
         sourceUrl: 'https://www.meteorologia.gov.py/emas/',
         updatedLocal: bundle.updatedLocal,
         fetchedAt: new Date(bundle.fetchedAt).toISOString(),
-        advisory: bundle.advisory,
+        advisory: bundle.advisory
+          ? {
+              ...bundle.advisory,
+              coversDistrict: advisoryCoversDistrict,
+            }
+          : null,
         nearestEmas,
         deptAccumStations,
         nationalAccumStations: activeAccumStations.slice(0, 12),
         nasaRain,
         rainSummary: {
+          forecastAvailable,
           isRainingNow,
           deptLiveRainMaxMm: Number(deptLiveRainMaxMm.toFixed(1)),
           nearestEmaRainMm: Number(nearestEmaRainMm.toFixed(1)),

@@ -1,12 +1,61 @@
 // Client-side AWS Terrarium SRTM PNG elevation decoder & cache
 // Formula: elevation (meters) = (R * 256 + G + B / 256) - 32768
 import {apiUrl} from './apiBase';
+import type {CustomDemRaster} from './customDemLoader';
 
 const TILE_SIZE = 256;
 const MAX_CACHE_TILES = 140;
 
 const tilePixelsCache = new Map<string, Uint8ClampedArray>();
 const inflightTileFetches = new Map<string, Promise<Uint8ClampedArray | null>>();
+let activeCustomDem: CustomDemRaster | null = null;
+
+export function setCustomDemOverride(dem: CustomDemRaster | null): void {
+  activeCustomDem = dem;
+}
+
+export function clearCustomDemOverride(): void {
+  activeCustomDem = null;
+}
+
+export function getCustomDemOverride(): CustomDemRaster | null {
+  return activeCustomDem;
+}
+
+export function sampleCustomDemElevation(
+  lat: number,
+  lon: number
+): {elevM: number; slopeDeg: number} | null {
+  const dem = activeCustomDem;
+  if (!dem) return null;
+  if (lon < dem.west || lon > dem.east || lat < dem.south || lat > dem.north) {
+    return null;
+  }
+  const fx = (lon - dem.west) / dem.pixelSizeLon - 0.5;
+  const fy = (dem.north - lat) / dem.pixelSizeLat - 0.5;
+  const x0 = Math.max(0, Math.min(dem.width - 1, Math.floor(fx)));
+  const y0 = Math.max(0, Math.min(dem.height - 1, Math.floor(fy)));
+  const elevM = dem.data[y0 * dem.width + x0];
+  if (Number.isNaN(elevM)) return null;
+
+  const left = dem.data[y0 * dem.width + Math.max(0, x0 - 1)];
+  const right = dem.data[y0 * dem.width + Math.min(dem.width - 1, x0 + 1)];
+  const up = dem.data[Math.max(0, y0 - 1) * dem.width + x0];
+  const down = dem.data[Math.min(dem.height - 1, y0 + 1) * dem.width + x0];
+
+  const mLon = dem.pixelSizeLon * 111320 * Math.cos((lat * Math.PI) / 180);
+  const mLat = dem.pixelSizeLat * 110574;
+  const dzDx =
+    !Number.isNaN(left) && !Number.isNaN(right)
+      ? (right - left) / Math.max(1, 2 * mLon)
+      : 0;
+  const dzDy =
+    !Number.isNaN(up) && !Number.isNaN(down)
+      ? (up - down) / Math.max(1, 2 * mLat)
+      : 0;
+  const slopeDeg = (Math.atan(Math.sqrt(dzDx * dzDx + dzDy * dzDy)) * 180) / Math.PI;
+  return {elevM, slopeDeg};
+}
 
 export function latLonToTilePixel(
   lat: number,
@@ -104,6 +153,9 @@ export function sampleCachedTerrariumElevation(
   lon: number,
   zoom = 12
 ): {elevM: number; slopeDeg: number} | null {
+  const custom = sampleCustomDemElevation(lat, lon);
+  if (custom) return custom;
+
   const {tx, ty, px, py} = latLonToTilePixel(lat, lon, zoom);
   const data = tilePixelsCache.get(`${zoom}/${tx}/${ty}`);
   if (!data) return null;

@@ -25,6 +25,7 @@ export interface JrcSceneItem {
 
 export interface S2WaterScenesResponse {
   source: string;
+  baselineMode?: 'recent' | 'seasonal';
   baselineWindowLabel?: string;
   baselineDate?: string | null;
   baselineCloudPct?: number | null;
@@ -872,6 +873,10 @@ export class SentinelWaterOverlayLayer extends L.GridLayer {
   private cfg: SentinelWaterConfig;
   private onMetricsChange?: (metrics: SatelliteWaterMetrics) => void;
   private zonalGen = 0;
+  private waterTileCache = new Map<
+    string,
+    {w: number; h: number; curWater: Uint8Array; isNew: Uint8Array}
+  >();
 
   constructor(
     cfg: SentinelWaterConfig,
@@ -950,11 +955,37 @@ export class SentinelWaterOverlayLayer extends L.GridLayer {
     this.cfg = {...next, computedOtsuDb: preservedOtsu};
 
     if (analysisChanged) {
+      this.waterTileCache.clear();
       this.recomputeZonalMetrics();
     }
     if (analysisChanged || !sameView || !sameBackdrop) {
       this.redraw();
     }
+  }
+
+  public sampleWaterAtLatLon(
+    lat: number,
+    lon: number
+  ): {detected: boolean; isNew: boolean} | null {
+    // Check highest cached zoom first (13 down to 10) for sharpest field validation
+    for (let z = 13; z >= 10; z--) {
+      const n = 1 << z;
+      const xFloat = ((lon + 180) / 360) * n;
+      const latRad = (lat * Math.PI) / 180;
+      const yFloat =
+        ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+      const tx = Math.floor(xFloat);
+      const ty = Math.floor(yFloat);
+      const cached = this.waterTileCache.get(`${z}/${tx}/${ty}`);
+      if (!cached) continue;
+      const px = Math.min(cached.w - 1, Math.max(0, Math.floor((xFloat - tx) * cached.w)));
+      const py = Math.min(cached.h - 1, Math.max(0, Math.floor((yFloat - ty) * cached.h)));
+      const idx = py * cached.w + px;
+      const isNew = cached.isNew[idx] === 1;
+      const detected = isNew || cached.curWater[idx] === 1;
+      return {detected, isNew};
+    }
+    return null;
   }
 
   /**
@@ -1183,6 +1214,16 @@ export class SentinelWaterOverlayLayer extends L.GridLayer {
           sarGrayArr,
         } = res;
         const totalPx = w * h;
+        if (this.waterTileCache.size >= 140) {
+          const oldest = this.waterTileCache.keys().next().value;
+          if (oldest) this.waterTileCache.delete(oldest);
+        }
+        this.waterTileCache.set(`${coords.z}/${coords.x}/${coords.y}`, {
+          w,
+          h,
+          curWater: curWaterArr,
+          isNew: newFloodArr,
+        });
         const out = ctx.createImageData(w, h);
         const outData = out.data;
 

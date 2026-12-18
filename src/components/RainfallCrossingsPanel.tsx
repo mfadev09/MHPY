@@ -123,11 +123,13 @@ interface DmhRainfallResponse {
     title: string;
     detail: string;
     sourceUrl: string;
+    coversDistrict?: boolean | null;
   };
   nearestEmas: DmhEmaStation[];
   deptAccumStations: DmhAccumRainStation[];
   nationalAccumStations: DmhAccumRainStation[];
   rainSummary: {
+    forecastAvailable?: boolean;
     isRainingNow: boolean;
     deptLiveRainMaxMm: number;
     nearestEmaRainMm: number;
@@ -1029,19 +1031,40 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
         {rainData?.advisory && (
           <div
             className={`rounded-md border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs ${
-              rainData.advisory.active
-                ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
-                : 'bg-emerald-50/70 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-900 dark:text-emerald-200'
+              !rainData.advisory.active
+                ? 'bg-emerald-50/70 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-900 dark:text-emerald-200'
+                : rainData.advisory.coversDistrict === false
+                  ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-900/70 text-amber-950 dark:text-amber-200'
+                  : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
             }`}
           >
             <div className="flex items-start gap-2.5">
               {rainData.advisory.active ? (
-                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    rainData.advisory.coversDistrict === false
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                  aria-hidden="true"
+                />
               ) : (
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
               )}
               <div>
-                <div className="font-semibold">{rainData.advisory.title}</div>
+                <div className="font-semibold flex flex-wrap items-center gap-2">
+                  <span>{rainData.advisory.title}</span>
+                  {rainData.advisory.active && rainData.advisory.coversDistrict === false && (
+                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-200/80 dark:bg-amber-900/70 text-amber-950 dark:text-amber-100">
+                      Aviso nacional · {district.name} fuera de lista afectada
+                    </span>
+                  )}
+                  {rainData.advisory.active && rainData.advisory.coversDistrict === true && (
+                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-red-200/90 dark:bg-red-900/80 text-red-950 dark:text-red-100">
+                      Afecta a {district.department}
+                    </span>
+                  )}
+                </div>
                 <div className="text-[11px] opacity-90 mt-0.5">
                   {rainData.advisory.detail}
                 </div>
@@ -1087,16 +1110,24 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
             <div className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100 mt-1">
               {rainLoading
                 ? '...'
-                : summary?.isRainingNow
-                  ? 'En curso (0 h)'
-                  : summary?.hoursUntilRainStart != null
-                    ? `En ${summary.hoursUntilRainStart} h`
-                    : 'Sin lluvia 48h'}
+                : summary && summary.forecastAvailable === false
+                  ? 'Pronóstico s/d'
+                  : summary?.isRainingNow
+                    ? 'En curso (0 h)'
+                    : summary?.hoursUntilRainStart != null
+                      ? `En ${summary.hoursUntilRainStart} h`
+                      : 'Sin lluvia 48h'}
             </div>
             <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-              {summary
-                ? `Acum. 24h: ${summary.accum24hMm} mm · Prob máx ${summary.maxProb48h}%`
-                : 'Horizonte 48–72 h'}
+              {summary && summary.forecastAvailable === false
+                ? 'Open-Meteo no respondió; reintenta con Actualizar'
+                : summary
+                  ? `Acum. 24h: ${summary.accum24hMm} mm · Prob máx ${summary.maxProb48h}%${
+                      summary.hoursUntilPeak != null && summary.peakRateMmH >= 0.5
+                        ? ` · Pico +${summary.hoursUntilPeak}h (${summary.peakRateMmH} mm/h)`
+                        : ''
+                    }`
+                  : 'Horizonte 48–72 h'}
             </div>
           </div>
 
