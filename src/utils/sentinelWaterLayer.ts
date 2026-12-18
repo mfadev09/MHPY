@@ -62,6 +62,7 @@ export interface SentinelSpatialMask {
   classifyPoint: (lat: number, lon: number) => 0 | 1 | 2; // 0=outside, 1=district, 2=buffer5km
   isGentleSlope?: (lat: number, lon: number) => boolean;
   sampleSrtm?: (lat: number, lon: number) => {elevM: number; slopeDeg: number} | null;
+  isBfsFlooded?: (lat: number, lon: number) => boolean;
   maxRiverSurgeElevM?: number;
 }
 
@@ -78,6 +79,8 @@ export interface SatelliteWaterMetrics {
   districtWaterKm2: number | null;
   buffer5kmWaterKm2: number | null;
   totalZoneWaterKm2: number | null;
+  bfsOverlapDistrictKm2?: number | null;
+  bfsOverlapBuffer5kmKm2?: number | null;
   tilesSampled: number;
   jrcMaskActive?: boolean;
   otsuThresholdDb?: number | null;
@@ -465,6 +468,8 @@ interface EvaluatedTileMasks {
   newExpansionKm2: number;
   districtWaterKm2: number;
   buffer5kmWaterKm2: number;
+  bfsOverlapDistrictKm2: number;
+  bfsOverlapBuffer5kmKm2: number;
   otsuHist?: Uint32Array;
 }
 
@@ -580,6 +585,8 @@ async function evaluateTileInAoi(
   let newExpansionPx = 0;
   let districtWaterPx = 0;
   let buffer5kmWaterPx = 0;
+  let bfsOverlapDistrictPx = 0;
+  let bfsOverlapBuffer5kmPx = 0;
 
   // Pass 1: Clip strictly to District + 5 km Buffer & classify optical/radar/JRC pixels
   for (let i = 0; i < totalPx; i++) {
@@ -806,8 +813,14 @@ async function evaluateTileInAoi(
 
     newFloodArr[i] = 1;
     newExpansionPx++;
-    if (zoneCls === 1) districtWaterPx++;
-    else if (zoneCls === 2) buffer5kmWaterPx++;
+    const overlapsBfs = Boolean(cfgSnap.spatialMask?.isBfsFlooded?.(pixLat, pixLon));
+    if (zoneCls === 1) {
+      districtWaterPx++;
+      if (overlapsBfs) bfsOverlapDistrictPx++;
+    } else if (zoneCls === 2) {
+      buffer5kmWaterPx++;
+      if (overlapsBfs) bfsOverlapBuffer5kmPx++;
+    }
   }
 
   return {
@@ -829,6 +842,8 @@ async function evaluateTileInAoi(
     newExpansionKm2: newExpansionPx * pixelAreaKm2,
     districtWaterKm2: districtWaterPx * pixelAreaKm2,
     buffer5kmWaterKm2: buffer5kmWaterPx * pixelAreaKm2,
+    bfsOverlapDistrictKm2: bfsOverlapDistrictPx * pixelAreaKm2,
+    bfsOverlapBuffer5kmKm2: bfsOverlapBuffer5kmPx * pixelAreaKm2,
     otsuHist,
   };
 }
@@ -846,6 +861,8 @@ const EMPTY_METRICS: SatelliteWaterMetrics = {
   districtWaterKm2: null,
   buffer5kmWaterKm2: null,
   totalZoneWaterKm2: null,
+  bfsOverlapDistrictKm2: null,
+  bfsOverlapBuffer5kmKm2: null,
   tilesSampled: 0,
   jrcMaskActive: false,
   otsuThresholdDb: null,
@@ -1043,6 +1060,8 @@ export class SentinelWaterOverlayLayer extends L.GridLayer {
         let newExpansionKm2 = 0;
         let districtWaterKm2 = 0;
         let buffer5kmWaterKm2 = 0;
+        let bfsOverlapDistrictKm2 = 0;
+        let bfsOverlapBuffer5kmKm2 = 0;
         let tilesSampled = 0;
         let jrcMaskActive = false;
 
@@ -1059,6 +1078,8 @@ export class SentinelWaterOverlayLayer extends L.GridLayer {
           newExpansionKm2 += r.newExpansionKm2;
           districtWaterKm2 += r.districtWaterKm2;
           buffer5kmWaterKm2 += r.buffer5kmWaterKm2;
+          bfsOverlapDistrictKm2 += r.bfsOverlapDistrictKm2;
+          bfsOverlapBuffer5kmKm2 += r.bfsOverlapBuffer5kmKm2;
         }
 
         if (zoneTotalPx === 0 || tilesSampled === 0) {
@@ -1100,6 +1121,8 @@ export class SentinelWaterOverlayLayer extends L.GridLayer {
           districtWaterKm2: distKm2,
           buffer5kmWaterKm2: bufKm2,
           totalZoneWaterKm2: totalNewKm2,
+          bfsOverlapDistrictKm2: Number(bfsOverlapDistrictKm2.toFixed(2)),
+          bfsOverlapBuffer5kmKm2: Number(bfsOverlapBuffer5kmKm2.toFixed(2)),
           tilesSampled,
           jrcMaskActive,
           otsuThresholdDb: effectiveOtsuDb,
