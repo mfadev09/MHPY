@@ -515,6 +515,8 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   const selectionLayerRef = useRef<L.LayerGroup | null>(null);
   const buildingsMapRef = useRef<Map<string, RealBuildingFootprint>>(new Map());
   const queriedBuildingBoxesRef = useRef<Set<string>>(new Set());
+  const buildingsBoxCacheRef = useRef<Map<string, RealBuildingFootprint[]>>(new Map());
+  const buildingsAbortRef = useRef<AbortController | null>(null);
 
   const [renderMode, setRenderMode] = useState<MapRenderMode>('flood-risk');
   const [basemap, setBasemap] = useState<BasemapId>('esri');
@@ -604,6 +606,9 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   const [realBuildings, setRealBuildings] = useState<RealBuildingFootprint[]>(
     []
   );
+  const [buildingsSource, setBuildingsSource] = useState<string>(
+    'Humanitarian Data Exchange (HOT OSM · PRY 2026-12-02)'
+  );
   const [importedBuildings, setImportedBuildings] = useState<
     RealBuildingFootprint[]
   >([]);
@@ -616,8 +621,9 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [buildingsStatus, setBuildingsStatus] = useState<
-    'idle' | 'loading' | 'ready' | 'error'
-  >('idle');
+    'idle' | 'zoom-required' | 'loading' | 'ready' | 'error'
+  >('zoom-required');
+  const [mapZoom, setMapZoom] = useState<number>(12);
   const [clickedRealSrtm, setClickedRealSrtm] = useState<{
     lat: number;
     lon: number;
@@ -714,11 +720,12 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     setClickedRealSrtm(null);
     buildingsMapRef.current.clear();
     queriedBuildingBoxesRef.current.clear();
+    buildingsBoxCacheRef.current.clear();
     setRealBuildings([]);
     setImportedBuildings([]);
     setImportedFileLabel(null);
     setImportError(null);
-    setBuildingsStatus('idle');
+    setBuildingsStatus('zoom-required');
   }, [district.id, district.lat, district.lon, district.name]);
 
   const isGaul = aoiMode === 'fao-gaul-buffer';
@@ -798,6 +805,10 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
 
   const isPointInActiveAoi = useCallback(
     (lat: number, lon: number): boolean => {
+      const [bW, bS, bE, bN] = activeBbox;
+      if (lon < bW || lon > bE || lat < bS || lat > bN) {
+        return false;
+      }
       if (isGaul) {
         const targetGeo =
           radiusKm > 0.05 && bufferGeoFeature
@@ -820,6 +831,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       return dKm <= Math.max(1, radiusKm);
     },
     [
+      activeBbox,
       isGaul,
       radiusKm,
       bufferGeoFeature,
@@ -1422,134 +1434,150 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     profileLatOffsetKm,
   ]);
 
-  // Fetch real OSM building footprints for current map viewport / district core
+  // Fetch real HDX building footprints strictly for the currently visible zoomed-in viewport
   const fetchBoxBuildings = useCallback(
     async (
       qSouth: number,
       qWest: number,
       qNorth: number,
-      qEast: number
-    ) => {
-      const boxKey = `${district.id}:${qSouth},${qWest},${qNorth},${qEast}`;
-      if (queriedBuildingBoxesRef.current.has(boxKey)) {
-        if (buildingsMapRef.current.size > 0) setBuildingsStatus('ready');
-        return;
+      qEast: number,
+      limit = 1100,
+      signal?: AbortSignal
+    ): Promise<RealBuildingFootprint[]> => {
+      const boxKey = `${district.id}:${qSouth},${qWest},${qNorth},${qEast}:L${limit}`;
+      const cachedBox = buildingsBoxCacheRef.current.get(boxKey);
+      if (cachedBox) {
+        return cachedBox;
       }
 
       const resp = await fetch(
-        apiUrl(`/api/geo/buildings?south=${qSouth}&west=${qWest}&north=${qNorth}&east=${qEast}`)
+        apiUrl(
+          `/api/geo/buildings?south=${qSouth}&west=${qWest}&north=${qNorth}&east=${qEast}&limit=${limit}`
+        ),
+        {signal}
       );
       if (!resp.ok) throw new Error('HTTP error');
       const data = (await resp.json()) as BuildingsApiResponse;
       queriedBuildingBoxesRef.current.add(boxKey);
+      if (data.source) setBuildingsSource(data.source);
 
-      const store = buildingsMapRef.current;
-      for (const b of data.buildings) {
-        if (store.has(b.id)) {
-          store.delete(b.id);
-        } else if (store.size >= 9000) {
-          const oldest = store.keys().next().value;
-          if (oldest) store.delete(oldest);
-        }
-        store.set(b.id, b);
+      if (buildingsBoxCacheRef.current.size >= 30) {
+        const oldest = buildingsBoxCacheRef.current.keys().next().value;
+        if (oldest) buildingsBoxCacheRef.current.delete(oldest);
       }
+      buildingsBoxCacheRef.current.set(boxKey, data.buildings);
+      return data.buildings;
     },
     [district.id]
   );
 
-  const fetchBuildingsForViewport = useCallback(
-    async (isInitialDistrictLoad = false) => {
-      if (!showPolysOverlay || importedBuildings.length > 0) return;
-      const map = leafletMapRef.current;
+  const fetchBuildingsForViewport = useCallback(async () => {
+    if (!showPolysOverlay || importedBuildings.length > 0) return;
+    const map = leafletMapRef.current;
+    if (!map) return;
 
-      let south: number;
-      let west: number;
-      let north: number;
-      let east: number;
+    const zoom = map.getZoom();
+    setMapZoom(zoom);
+    const b = map.getBounds();
+    const south = b.getSouth();
+    const west = b.getWest();
+    const north = b.getNorth();
+    const east = b.getEast();
+    const spanLat = north - south;
+    const spanLon = east - west;
 
-      if (map) {
-        const b = map.getBounds();
-        south = b.getSouth();
-        west = b.getWest();
-        north = b.getNorth();
-        east = b.getEast();
-      } else {
-        const [w, s, e, n] = activeBbox;
-        south = s;
-        west = w;
-        north = n;
-        east = e;
+    // Only load & draw buildings when zoomed in on a local area (zoom >= 14 & bounded viewport)
+    if (zoom < 14 || spanLat > 0.06 || spanLon > 0.075) {
+      if (buildingsAbortRef.current) {
+        buildingsAbortRef.current.abort();
+        buildingsAbortRef.current = null;
       }
+      setRealBuildings((prev) => (prev.length === 0 ? prev : []));
+      setBuildingsStatus('zoom-required');
+      return;
+    }
 
-      // Clamp to max ~0.07° around center; when zoomed out across a huge district (e.g. Concepción),
-      // anchor the initial/wide query on the main city (district.lat/lon) instead of empty rural midpoints.
-      const wideSpan = north - south > 0.22 || east - west > 0.22;
-      const midLat = isInitialDistrictLoad || wideSpan ? district.lat : (south + north) / 2;
-      const midLon = isInitialDistrictLoad || wideSpan ? district.lon : (west + east) / 2;
-      const halfLat = Math.min(0.035, Math.max(0.012, (north - south) / 2));
-      const halfLon = Math.min(0.035, Math.max(0.012, (east - west) / 2));
-      const qSouth = Number((midLat - halfLat).toFixed(3));
-      const qNorth = Number((midLat + halfLat).toFixed(3));
-      const qWest = Number((midLon - halfLon).toFixed(3));
-      const qEast = Number((midLon + halfLon).toFixed(3));
+    // Query strictly the current visible frame (clamped max 0.05° span)
+    const midLat = (south + north) / 2;
+    const midLon = (west + east) / 2;
+    const halfLat = Math.min(0.025, Math.max(0.002, spanLat / 2));
+    const halfLon = Math.min(0.025, Math.max(0.002, spanLon / 2));
 
+    const qSouth = Number((midLat - halfLat).toFixed(3));
+    const qNorth = Number((midLat + halfLat).toFixed(3));
+    const qWest = Number((midLon - halfLon).toFixed(3));
+    const qEast = Number((midLon + halfLon).toFixed(3));
+    const dynamicLimit = zoom >= 16 ? 1500 : zoom >= 15 ? 1100 : 800;
+
+    if (buildingsAbortRef.current) {
+      buildingsAbortRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    buildingsAbortRef.current = ctrl;
+
+    const boxKey = `${district.id}:${qSouth},${qWest},${qNorth},${qEast}:L${dynamicLimit}`;
+    if (!buildingsBoxCacheRef.current.has(boxKey)) {
       setBuildingsStatus('loading');
-      try {
-        if (isInitialDistrictLoad && district.id === 'asuncion') {
-          // Load all 3 riverside flood-risk sectors in parallel on initial Asunción view
-          await Promise.allSettled([
-            fetchBoxBuildings(-25.292, -57.642, -25.258, -57.606), // Chacarita / Centro
-            fetchBoxBuildings(-25.335, -57.665, -25.298, -57.630), // Bañado Sur / Tacumbú
-            fetchBoxBuildings(-25.272, -57.620, -25.242, -57.584), // Bañado Norte / Tablada
-          ]);
-        } else {
-          await fetchBoxBuildings(qSouth, qWest, qNorth, qEast);
-        }
+    }
 
-        setRealBuildings(Array.from(buildingsMapRef.current.values()));
-        setBuildingsStatus('ready');
-        void prefetchTerrariumBounds(qSouth, qNorth, qWest, qEast, 12).then(
-          (loaded) => {
-            if (loaded > 0) scheduleTerrariumTick();
-          }
-        );
-      } catch {
-        if (buildingsMapRef.current.size === 0) {
-          setBuildingsStatus('error');
-        } else {
-          setBuildingsStatus('ready');
+    try {
+      const boxBuildings = await fetchBoxBuildings(
+        qSouth,
+        qWest,
+        qNorth,
+        qEast,
+        dynamicLimit,
+        ctrl.signal
+      );
+      if (ctrl.signal.aborted) return;
+
+      // Render strictly only buildings inside the visible screen frame
+      const visibleBuildings = boxBuildings.filter(
+        (item) =>
+          item.centerLat >= south &&
+          item.centerLat <= north &&
+          item.centerLon >= west &&
+          item.centerLon <= east
+      );
+
+      setRealBuildings(visibleBuildings);
+      setBuildingsStatus('ready');
+      void prefetchTerrariumBounds(qSouth, qNorth, qWest, qEast, 12).then(
+        (loaded) => {
+          if (loaded > 0) scheduleTerrariumTick();
         }
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
       }
-    },
-    [
-      showPolysOverlay,
-      importedBuildings.length,
-      activeBbox,
-      district.id,
-      district.lat,
-      district.lon,
-      fetchBoxBuildings,
-      scheduleTerrariumTick,
-    ]
-  );
+      setRealBuildings([]);
+      setBuildingsStatus('error');
+    }
+  }, [
+    showPolysOverlay,
+    importedBuildings.length,
+    district.id,
+    fetchBoxBuildings,
+    scheduleTerrariumTick,
+  ]);
 
-  // Trigger initial & viewport-pan building footprint loading + Terrarium DEM prefetch
+  // Trigger dynamic viewport-only building footprint loading on pan/zoom + Terrarium DEM prefetch
   useEffect(() => {
     const map = leafletMapRef.current;
-    const initialTimer = showPolysOverlay
-      ? setTimeout(() => {
-          void fetchBuildingsForViewport(true);
-        }, 350)
-      : null;
+    if (!map) return;
 
-    if (!map) {
-      return () => {
-        if (initialTimer) clearTimeout(initialTimer);
-      };
+    // Sync immediately when layer is toggled on while already zoomed in
+    if (showPolysOverlay) {
+      void fetchBuildingsForViewport();
+    } else {
+      buildingsAbortRef.current?.abort();
+      setRealBuildings((prev) => (prev.length === 0 ? prev : []));
     }
 
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const onMoveEnd = () => {
+      setMapZoom(map.getZoom());
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         const b = map.getBounds();
@@ -1563,15 +1591,15 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
           if (loaded > 0) scheduleTerrariumTick();
         });
         if (showPolysOverlay) {
-          void fetchBuildingsForViewport(false);
+          void fetchBuildingsForViewport();
         }
-      }, 420);
+      }, 220);
     };
 
     map.on('moveend', onMoveEnd);
     return () => {
-      if (initialTimer) clearTimeout(initialTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
+      buildingsAbortRef.current?.abort();
       map.off('moveend', onMoveEnd);
     };
   }, [showPolysOverlay, fetchBuildingsForViewport, scheduleTerrariumTick]);
@@ -1703,7 +1731,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
         ? importedBuildings
         : realBuildings.length > 0
           ? realBuildings
-          : buildingsStatus === 'error'
+          : buildingsStatus === 'error' && mapZoom >= 14
             ? housingPolys2026
             : [];
 
@@ -1754,6 +1782,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     importedBuildings,
     realBuildings,
     buildingsStatus,
+    mapZoom,
     housingPolys2026,
     district,
     riverBaselineM,
@@ -1779,45 +1808,65 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     ]
   );
 
-  // Render thousands of exact house polygons fast via Leaflet Canvas renderer
+  // Render building footprints incrementally in rAF chunks via Leaflet Canvas renderer
   useEffect(() => {
     const buildingsGroup = buildingsGroupRef.current;
     const renderer = buildingsRendererRef.current;
     if (!buildingsGroup || !renderer) return;
 
     buildingsGroup.clearLayers();
-    if (!showPolysOverlay) return;
+    if (!showPolysOverlay || evaluatedBuildings.items.length === 0) return;
 
-    for (const poly of evaluatedBuildings.items) {
-      let color = '#065f46';
-      let fillColor = '#00c896';
-      let fillOpacity = 0.52;
-      if (poly.riskLevel === 'Crítico') {
-        color = '#7f1d1d';
-        fillColor = '#dc2626';
-        fillOpacity = 0.78;
-      } else if (poly.riskLevel === 'Alto') {
-        color = '#7c2d12';
-        fillColor = '#ea580c';
-        fillOpacity = 0.72;
-      } else if (poly.riskLevel === 'Moderado') {
-        color = '#713f12';
-        fillColor = '#eab308';
-        fillOpacity = 0.62;
-      }
+    const items = evaluatedBuildings.items;
+    const CHUNK_SIZE = 500;
+    let idx = 0;
+    let rafId = 0;
+    let cancelled = false;
 
-      L.polygon(
-        poly.vertices.map((v) => [v.lat, v.lon] as [number, number]),
-        {
-          renderer,
-          color,
-          weight: 1,
-          fillColor,
-          fillOpacity,
-          interactive: false,
+    const drawNextChunk = () => {
+      if (cancelled) return;
+      const end = Math.min(idx + CHUNK_SIZE, items.length);
+      for (; idx < end; idx++) {
+        const poly = items[idx];
+        let color = '#065f46';
+        let fillColor = '#00c896';
+        let fillOpacity = 0.52;
+        if (poly.riskLevel === 'Crítico') {
+          color = '#7f1d1d';
+          fillColor = '#dc2626';
+          fillOpacity = 0.78;
+        } else if (poly.riskLevel === 'Alto') {
+          color = '#7c2d12';
+          fillColor = '#ea580c';
+          fillOpacity = 0.72;
+        } else if (poly.riskLevel === 'Moderado') {
+          color = '#713f12';
+          fillColor = '#eab308';
+          fillOpacity = 0.62;
         }
-      ).addTo(buildingsGroup);
-    }
+
+        L.polygon(
+          poly.vertices.map((v) => [v.lat, v.lon] as [number, number]),
+          {
+            renderer,
+            color,
+            weight: 1,
+            fillColor,
+            fillOpacity,
+            interactive: false,
+          }
+        ).addTo(buildingsGroup);
+      }
+      if (idx < items.length) {
+        rafId = requestAnimationFrame(drawNextChunk);
+      }
+    };
+
+    drawNextChunk();
+    return () => {
+      cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [showPolysOverlay, evaluatedBuildings]);
 
   // Fit map bounds when district / buffer / AOI changes
@@ -2191,10 +2240,10 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   useEffect(() => {
     if (!onLiveMapSummaryChange) return;
     const buildingsSourceLabel = evaluatedBuildings.isImportedOpenBuildings
-      ? `Google Open Buildings v3 (${importedFileLabel ?? 'archivo importado'})`
+      ? `Catastro HDX / Shapefile (${importedFileLabel ?? 'archivo importado'})`
       : evaluatedBuildings.isRealFootprints
-        ? 'OpenStreetMap (Overpass) + filtro SRTM 30 m'
-        : 'Referencia Open Buildings v3 + Sentinel-2 2026';
+        ? `${buildingsSource} + filtro SRTM 30 m`
+        : 'HDX · Buildings of Paraguay (2026-12-02) + Sentinel-2 2026';
 
     const effectiveFloodDistrictKm2 =
       useConnectedBfs && bfsFloodResult.realDemReady
@@ -2246,6 +2295,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     bfsFloodResult,
     satMetrics,
     evaluatedBuildings,
+    buildingsSource,
     combinedExposure,
     importedFileLabel,
   ]);
@@ -2598,8 +2648,8 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                     {importProgressLabel
                       ? importProgressLabel
                       : importedFileLabel
-                        ? `Open Buildings (${importedBuildings.length.toLocaleString('es-PY')})`
-                        : 'Importar Open Buildings (.shp/.geojson)'}
+                        ? `Edificios HDX (${importedBuildings.length.toLocaleString('es-PY')})`
+                        : 'Importar Edificios HDX (.shp/.geojson)'}
                   </button>
                   {importedFileLabel && (
                     <button
@@ -3268,11 +3318,24 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                         </div>
                         {liveHydro?.glofasForecastPeakM3s != null && (
                           <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5 font-mono">
-                            Pico proyectado 14 días:{' '}
+                            Pico GloFAS 14d:{' '}
                             {Math.round(
                               liveHydro.glofasForecastPeakM3s
                             ).toLocaleString('es-PY')}{' '}
                             m³/s
+                          </div>
+                        )}
+                        {liveHydro?.geoglowsRiverId != null && (
+                          <div className="text-[10px] text-teal-700 dark:text-teal-400 mt-0.5 font-mono">
+                            GEOGLOWS #{liveHydro.geoglowsRiverId}:{' '}
+                            {liveHydro.geoglowsForecastPeakAvgM3s != null
+                              ? `${liveHydro.geoglowsForecastPeakAvgM3s.toLocaleString('es-PY', {
+                                  maximumFractionDigits: 1,
+                                })} m³/s (15d)`
+                              : 'sincronizando'}
+                            {liveHydro.geoglowsAlertLevel
+                              ? ` · ${liveHydro.geoglowsAlertLevel}`
+                              : ''}
                           </div>
                         )}
                       </div>
@@ -3423,10 +3486,26 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                     <span className="w-2.5 h-2.5 inline-block bg-orange-600 rounded-xs" />
                     Riesgo Alto
                   </span>
-                  <span className="font-mono text-slate-600 dark:text-slate-300">
+                  <span className="font-mono text-slate-600 dark:text-slate-300 inline-flex items-center gap-2">
                     {buildingsStatus === 'loading'
-                      ? '· Cargando huellas...'
-                      : `· ${evaluatedBuildings.totalCount.toLocaleString('es-PY')} edificios (${evaluatedBuildings.atRiskCount.toLocaleString('es-PY')} en riesgo)`}
+                      ? '· Cargando viviendas del cuadro...'
+                      : buildingsStatus === 'zoom-required' && importedBuildings.length === 0
+                        ? (
+                            <>
+                              <span>· Acerca zoom (14+) para ver viviendas en el cuadro</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const m = leafletMapRef.current;
+                                  if (m) m.setZoom(15, {animate: true});
+                                }}
+                                className="px-2 py-0.5 text-[11px] font-sans font-semibold rounded bg-sky-700 hover:bg-sky-800 text-white cursor-pointer"
+                              >
+                                Acercar aquí
+                              </button>
+                            </>
+                          )
+                        : `· ${evaluatedBuildings.totalCount.toLocaleString('es-PY')} edificios en cuadro (${evaluatedBuildings.atRiskCount.toLocaleString('es-PY')} en riesgo)`}
                   </span>
                 </>
               )}

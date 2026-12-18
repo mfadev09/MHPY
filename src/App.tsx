@@ -1343,6 +1343,24 @@ export default function App() {
                         }`
                       : 'GloFAS: sincronizando...'}
                   </span>
+                  <span className="text-slate-300 dark:text-slate-700 hidden sm:inline" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-slate-700 dark:text-slate-300 font-mono tabular-nums">
+                    {liveHydroSummary.geoglowsRiverId != null
+                      ? `Arroyos (GEOGLOWS): ${
+                          liveHydroSummary.geoglowsForecastPeakAvgM3s != null
+                            ? `Pico 15d ${liveHydroSummary.geoglowsForecastPeakAvgM3s.toLocaleString('es-PY', {
+                                maximumFractionDigits: 1,
+                              })} m³/s`
+                            : 'sin dato'
+                        }${
+                          liveHydroSummary.geoglowsAlertLevel
+                            ? ` · ${liveHydroSummary.geoglowsAlertLevel}`
+                            : ''
+                        }`
+                      : 'Arroyos (GEOGLOWS): sincronizando...'}
+                  </span>
                 </div>
 
                 <button
@@ -1675,12 +1693,12 @@ export default function App() {
             {/* Tab 3: Exposed Housing Sectors & Elevation Zones */}
             {activeTab === 'viviendas' && (
               <div className="space-y-6">
-                {/* Combined INE Census 2022 + Open Buildings Calibration Card */}
+                {/* Combined INE Census 2022 + HDX Buildings 2026 Calibration Card */}
                 <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-lg overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        Población Oficial (INE Censo 2022) × Huellas Open Buildings · {selectedDistrict.name}
+                        Población Oficial (INE Censo 2022) × Edificios HDX (2026) · {selectedDistrict.name}
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                         Calibración demográfica directa desde el Portal Geoestadístico del INE (código {ineStats?.districtCode ?? 'distrital'}) aplicada a las edificaciones del visor
@@ -1759,7 +1777,7 @@ export default function App() {
                                     ? ` (${liveMapSummary.dwellingStockCoveragePct}% del stock total de viviendas INE)`
                                     : ''
                                 }.`
-                              : 'Carga tu archivo Open Buildings (.shp / .geojson) en la pestaña Mapa y Riesgo para cruzar hasta 40.000 huellas del distrito con el Censo INE 2022.'}
+                              : 'Las huellas de Buildings of Paraguay (HDX 2026-12-02) se cargan automáticamente en Mapa y Riesgo, o puedes importar tu archivo (.shp / .geojson) para cruzar con el Censo INE 2022.'}
                           </div>
                         </div>
                         {liveMapSummary && liveMapSummary.buildingsTotalCount > 0 && (
@@ -1799,7 +1817,7 @@ export default function App() {
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                       {selectedDistrict.id === 'asuncion'
                         ? 'Referencia de bañados y riberas en Asunción (conteo exacto en la consola de Google Earth Engine)'
-                        : `En el script GEE, las huellas de Google Open Buildings v3 y Sentinel-2 2026 se filtran automáticamente sobre el polígono de ${selectedDistrict.name}.`}
+                        : `En el visor se cruzan las huellas HDX (hotosm_pry_buildings · 2026-12-02) y en Earth Engine la máscara edificada Sentinel-2 2026 sobre ${selectedDistrict.name}.`}
                     </p>
                   </div>
 
@@ -2060,6 +2078,12 @@ export default function App() {
                   </span>
                 </li>
                 <li>
+                  GEOGLOWS v2 (ECMWF · TDX-Hydro){' '}
+                  <span className="block text-xs font-mono text-slate-400">
+                    geoglows.ecmwf.int/api/v2 · Ensamble 51 miembros (15 d) y retorno ERA5
+                  </span>
+                </li>
+                <li>
                   Sentinel-1 RTC · Sentinel-2 L2A · JRC 5a{' '}
                   <span className="block text-xs font-mono text-slate-400">
                     MNDWI + QA SCL &amp; SAR VV dB (-12m vs Actual) · Planetary Computer
@@ -2098,21 +2122,27 @@ export default function App() {
                   </span>
                 </li>
                 <li>
-                  Google Open Buildings v3{' '}
+                  HDX · Buildings of Paraguay (2026){' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    Base 2026 + importación .SHP / GeoJSON / CSV
+                    hotosm_pry_buildings (2026-12-02 · PMTiles) + .SHP / GeoJSON
                   </span>
                 </li>
                 <li>
-                  OpenStreetMap (Overpass) & Esri{' '}
+                  OpenStreetMap (Overpass API) · Red Hídrica{' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    Huellas edilicias e imagen satelital HD
+                    Ríos, arroyos, canales, puentes viales y confluencias (cruces)
                   </span>
                 </li>
                 <li>
-                  Sentinel-2 Cloudless 2024 (EOX){' '}
+                  Semillas Hidráulicas de Ríos (BFS){' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    Mosaico óptico libre de nubosidad
+                    DEM Terrarium/SRTM + reglas DMH y vaguada mínima distrital
+                  </span>
+                </li>
+                <li>
+                  Esri World Imagery &amp; Sentinel-2 Cloudless 2024 (EOX){' '}
+                  <span className="block text-xs font-mono text-slate-400">
+                    Imagen satelital HD y mosaico óptico sin nubosidad
                   </span>
                 </li>
               </ul>
@@ -2138,7 +2168,7 @@ export default function App() {
                 <li>
                   Población Expuesta Estimada{' '}
                   <span className="block text-xs font-mono text-slate-400">
-                    Open Buildings × factor censal INE distrital
+                    Edificios HDX (2026) × factor censal INE distrital
                   </span>
                 </li>
                 <li>

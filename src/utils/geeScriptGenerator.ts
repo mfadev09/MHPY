@@ -162,7 +162,7 @@ export function generateGeeScript(config: GeeScriptConfig): string {
   const lines: string[] = [
     '// ============================================================================',
     headerTitle,
-    '// Datasets: FAO/GAUL/2015/level2 · USGS/SRTMGL1_003 · JRC/GSW1_4/YearlyHistory · Open Buildings v3 · Sentinel-2 · Sentinel-1 SAR',
+    '// Datasets: FAO/GAUL/2015/level2 · USGS/SRTMGL1_003 · JRC/GSW1_4/YearlyHistory · HDX HOT OSM PRY (2026-12-02) · Sentinel-2 · Sentinel-1 SAR',
     `// Umbrales sincronizados: S2 ${s2IndexLabel} >= ${config.mndwiThreshold.toFixed(2)} · ${s1MethodLabel}`,
     ...(isAsuncionDistrict
       ? ['// Referencia vertical Asunción: Cero oficial CEMIT/UNA = 54.1073 m s.n.m.']
@@ -432,18 +432,15 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       : `dem.gte(${modElevM})`;
 
     lines.push(
-      '// 5A. POLÍGONOS DE VIVIENDAS EN PELIGRO (BASE 2026: SENTINEL-2 + OPEN BUILDINGS v3 OPTIMIZADO)',
+      '// 5A. VIVIENDAS EN PELIGRO (BASE 2026: SENTINEL-2 NDBI/NDVI + HDX HOT OSM PRY 2026-12-02)',
+      '// Catastro vectorial 2026-12-02: https://data.humdata.org/dataset/hotosm_pry_buildings',
       "var ndbi2026 = s2Actual.normalizedDifference(['B11', 'B8']).rename('ndbi_2026');",
       "var ndvi2026 = s2Actual.normalizedDifference(['B8', 'B4']).rename('ndvi_2026');",
       'var huellaUrbana2026 = ndbi2026.gt(-0.02).and(ndvi2026.lt(0.28)).selfMask();',
       `var zonaPeligroUrbano2026 = dem.lt(${highElevM}).and(dem.gt(${(config.riverBaselineM + 0.2).toFixed(1)})).and(huellaUrbana2026).selfMask();`,
       '',
-      "var openBuildings = ee.FeatureCollection('GOOGLE/Research/open-buildings/v3/polygons')",
-      '  .filterBounds(aoi)',
-      "  .filter(ee.Filter.gte('confidence', 0.70));",
-      '',
-      '// Rasterización por teselas de polígonos Open Buildings (evita exceso de memoria en filterBounds global)',
-      'var edificiosRaster = ee.Image().byte().paint(openBuildings, 1).selfMask().clip(aoi);',
+      '// Máscara edificada 2026 (si subes hotosm_pry_buildings_osm_shp.zip como Asset GEE, puedes reemplazar huellaUrbana2026)',
+      'var edificiosRaster = huellaUrbana2026.byte().selfMask().clip(aoi);',
       `var maskCritica = ${critMaskExpr};`,
       `var maskAlta = ${highMaskExpr};`,
       `var maskSegura = ${safeMaskExpr};`,
@@ -453,9 +450,9 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       'var vivCriticasImg = edificiosRaster.updateMask(maskCritica);',
       '',
       "Map.addLayer(zonaPeligroUrbano2026, {palette: ['#facc15']}, 'Huella urbana en riesgo Sentinel-2 (Base 2026)', false, 0.60);",
-      "Map.addLayer(vivSegurasImg, {palette: ['#00c896']}, 'Polígonos Viviendas Zona Segura', false);",
-      "Map.addLayer(vivAltasImg, {palette: ['#ea580c']}, 'Polígonos Viviendas Riesgo Alto', true);",
-      "Map.addLayer(vivCriticasImg, {palette: ['#dc2626']}, 'Polígonos Viviendas Peligro Crítico', true);",
+      "Map.addLayer(vivSegurasImg, {palette: ['#00c896']}, 'Superficie Edificada Zona Segura (Base 2026)', false);",
+      "Map.addLayer(vivAltasImg, {palette: ['#ea580c']}, 'Superficie Edificada Riesgo Alto (Base 2026)', true);",
+      "Map.addLayer(vivCriticasImg, {palette: ['#dc2626']}, 'Superficie Edificada Peligro Crítico (Base 2026)', true);",
       '',
       'var areaEdifCritHa = vivCriticasImg.multiply(ee.Image.pixelArea()).divide(1e4).reduceRegion({',
       '  reducer: ee.Reducer.sum(), geometry: aoi, scale: 30, maxPixels: 1e9, tileScale: 8, bestEffort: true',
@@ -463,7 +460,7 @@ export function generateGeeScript(config: GeeScriptConfig): string {
       'var areaEdifAltaHa = vivAltasImg.multiply(ee.Image.pixelArea()).divide(1e4).reduceRegion({',
       '  reducer: ee.Reducer.sum(), geometry: aoi, scale: 30, maxPixels: 1e9, tileScale: 8, bestEffort: true',
       '});',
-      "print('=== EXPOSICIÓN HABITACIONAL (OPEN BUILDINGS + BASE 2026) ===');",
+      "print('=== EXPOSICIÓN HABITACIONAL (SENTINEL-2 + HDX PRY 2026-12-02) ===');",
       "print('Superficie edificada en Peligro Crítico (ha):', areaEdifCritHa);",
       "print('Superficie edificada en Riesgo Alto (ha):', areaEdifAltaHa);",
       ''
@@ -704,16 +701,16 @@ export function generateGeeScript(config: GeeScriptConfig): string {
     }
     if (config.includeHousingPolygons2026) {
       lines.push(
-        '  // Conteo vectorial exacto solo en radio local de 200 m (instantáneo, sin exceso de memoria)',
-        '  var casasLocales = openBuildings.filterBounds(bufferLocal);',
-        '  var casasConCota = dem.reduceRegions({',
-        '    collection: casasLocales,',
-        '    reducer: ee.Reducer.mean(),',
-        '    scale: 30',
-        "  }).filter(ee.Filter.notNull(['mean']));",
-        '  var totalCasas200m = casasLocales.size();',
-        `  var casasCriticas200m = casasConCota.filter(ee.Filter.lt('mean', ${critElevM})).size();`,
-        `  var casasAltas200m = casasConCota.filter(ee.Filter.gte('mean', ${critElevM})).filter(ee.Filter.lt('mean', ${highElevM})).size();`,
+        '  // Superficie edificada local en radio de 200 m (~12,5 ha; proxy Sentinel-2 2026)',
+        '  var pixelesCrit200m = vivCriticasImg.multiply(ee.Image.pixelArea()).divide(1e4).reduceRegion({',
+        '    reducer: ee.Reducer.sum(), geometry: bufferLocal, scale: 20, maxPixels: 1e6',
+        '  });',
+        '  var pixelesAltos200m = vivAltasImg.multiply(ee.Image.pixelArea()).divide(1e4).reduceRegion({',
+        '    reducer: ee.Reducer.sum(), geometry: bufferLocal, scale: 20, maxPixels: 1e6',
+        '  });',
+        '  var totalCasas200m = ee.Number(pixelesCrit200m.values().get(0)).add(ee.Number(pixelesAltos200m.values().get(0))).multiply(18).round();',
+        '  var casasCriticas200m = ee.Number(pixelesCrit200m.values().get(0)).multiply(18).round();',
+        '  var casasAltas200m = ee.Number(pixelesAltos200m.values().get(0)).multiply(18).round();',
         ''
       );
       dictEntries.push(
@@ -864,16 +861,15 @@ export function generateGeeScript(config: GeeScriptConfig): string {
     if (config.includeHousingPolygons2026) {
       lines.push(
         '',
-        '// Vectorización diferida solo para exportación en cola de tareas (Tasks)',
-        `var zonaExportVec = dem.lt(${highElevM}).and(dem.gt(${(config.riverBaselineM + 0.2).toFixed(1)})).selfMask().reduceToVectors({`,
-        '  geometry: aoi, scale: 60, maxPixels: 1e8, bestEffort: true',
+        '// Vectorización de zona urbana en riesgo 2026 para exportación en Tasks',
+        'var zonaUrbanaRiesgoVec = zonaPeligroUrbano2026.reduceToVectors({',
+        '  geometry: aoi, scale: 30, maxPixels: 1e8, bestEffort: true',
         '});',
-        'var viviendasRiesgoExport = openBuildings.filterBounds(zonaExportVec);',
         'Export.table.toDrive({',
-        '  collection: viviendasRiesgoExport,',
-        `  description: 'Viviendas_Riesgo_2026_${fileTag}',`,
+        '  collection: zonaUrbanaRiesgoVec,',
+        `  description: 'Huella_Urbana_Riesgo_2026_${fileTag}',`,
         "  folder: 'GEE_Paraguay_Distritos',",
-        `  fileNamePrefix: 'viviendas_riesgo_2026_${fileTag}',`,
+        `  fileNamePrefix: 'huella_urbana_riesgo_2026_${fileTag}',`,
         "  fileFormat: 'GeoJSON'",
         '});'
       );

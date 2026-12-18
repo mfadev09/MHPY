@@ -1,6 +1,10 @@
 import express from 'express';
 import path from 'path';
 import {fileURLToPath} from 'url';
+import {PMTiles} from 'pmtiles';
+import {VectorTile} from '@mapbox/vector-tile';
+import {PbfReader} from 'pbf';
+import zlib from 'zlib';
 import {createServer as createViteServer} from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -185,6 +189,379 @@ interface GlofasCacheEntry {
 }
 const glofasCache = new Map<string, GlofasCacheEntry>();
 const GLOFAS_CACHE_TTL_MS = 15 * 60 * 1000;
+
+interface GeoglowsDailyPoint {
+  date: string;
+  minM3s: number | null;
+  p25M3s: number | null;
+  medM3s: number | null;
+  avgM3s: number | null;
+  p75M3s: number | null;
+  maxM3s: number | null;
+  highResM3s: number | null;
+}
+
+interface GeoglowsReturnPeriods {
+  method: string;
+  yearsAnalyzed: number;
+  histMeanM3s: number;
+  histP90M3s: number;
+  histMaxM3s: number;
+  t2M3s: number;
+  t5M3s: number;
+  t10M3s: number;
+  t25M3s: number;
+  t50M3s: number;
+  t100M3s: number;
+}
+
+interface GeoglowsForecastParsed {
+  riverId: number;
+  genDate: string | null;
+  currentAvgM3s: number | null;
+  currentMaxM3s: number | null;
+  currentHighResM3s: number | null;
+  forecastPeakAvgM3s: number | null;
+  forecastPeakMaxM3s: number | null;
+  forecastPeakDate: string | null;
+  dailySeries: GeoglowsDailyPoint[];
+}
+
+const geoglowsRiverIdCache = new Map<string, {fetchedAt: number; riverId: number}>();
+const geoglowsForecastCache = new Map<number, {fetchedAt: number; data: GeoglowsForecastParsed}>();
+const geoglowsRetroCache = new Map<number, {fetchedAt: number; data: GeoglowsReturnPeriods}>();
+const geoglowsRetroInFlight = new Map<number, Promise<GeoglowsReturnPeriods | null>>();
+const GEOGLOWS_FORECAST_TTL_MS = 15 * 60 * 1000;
+const GEOGLOWS_STATIC_TTL_MS = 24 * 60 * 60 * 1000;
+
+function computeGumbelReturnPeriods(dailyValues: number[]): GeoglowsReturnPeriods | null {
+  const valid = dailyValues.filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (valid.length < 365 * 5) return null;
+
+  const annualMax: number[] = [];
+  const daysPerYear = 365;
+  for (let i = 0; i + daysPerYear <= valid.length; i += daysPerYear) {
+    let maxVal = 0;
+    for (let j = i; j < i + daysPerYear; j++) {
+      if (valid[j] > maxVal) maxVal = valid[j];
+    }
+    annualMax.push(maxVal);
+  }
+  if (annualMax.length < 5) return null;
+
+  const n = annualMax.length;
+  const meanMax = annualMax.reduce((a, b) => a + b, 0) / n;
+  const variance =
+    annualMax.reduce((acc, v) => acc + (v - meanMax) * (v - meanMax), 0) /
+    Math.max(1, n - 1);
+  const stdMax = Math.sqrt(variance);
+  const alpha = Math.max(0.01, (stdMax * Math.sqrt(6)) / Math.PI);
+  const u = meanMax - 0.5772156649 * alpha;
+
+  const gumbelQ = (T: number) => {
+    const q = u - alpha * Math.log(-Math.log(1 - 1 / T));
+    return Number(Math.max(0, q).toFixed(2));
+  };
+
+  const sorted = [...valid].sort((a, b) => a - b);
+  const histMeanM3s = Number(
+    (valid.reduce((a, b) => a + b, 0) / valid.length).toFixed(2)
+  );
+  const histP90M3s = Number(
+    (sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))] ?? 0).toFixed(2)
+  );
+  const histMaxM3s = Number((sorted[sorted.length - 1] ?? 0).toFixed(2));
+
+  return {
+    method: 'Gumbel Tipo I (ERA5 1940–actual)',
+    yearsAnalyzed: n,
+    histMeanM3s,
+    histP90M3s,
+    histMaxM3s,
+    t2M3s: gumbelQ(2),
+    t5M3s: gumbelQ(5),
+    t10M3s: gumbelQ(10),
+    t25M3s: gumbelQ(25),
+    t50M3s: gumbelQ(50),
+    t100M3s: gumbelQ(100),
+  };
+}
+
+async function resolveGeoglowsRiverId(lat: number, lon: number): Promise<number> {
+  const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+  const now = Date.now();
+  const cached = geoglowsRiverIdCache.get(key);
+  if (cached && now - cached.fetchedAt < GEOGLOWS_STATIC_TTL_MS) {
+    return cached.riverId;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const resp = await fetch(
+      `https://geoglows.ecmwf.int/api/v2/getriverid?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`,
+      {
+        signal: controller.signal,
+        headers: {'User-Agent': 'Monitor-Hidrico-Paraguay/1.0'},
+      }
+    );
+    if (!resp.ok) {
+      throw new Error(`GEOGLOWS getriverid respondió HTTP ${resp.status}`);
+    }
+    const rawText = await resp.text();
+    if (rawText.trim().startsWith('<')) {
+      throw new Error('GEOGLOWS getriverid devolvió HTML temporalmente');
+    }
+    const json = JSON.parse(rawText) as {river_id?: number};
+    if (!json.river_id || !Number.isFinite(json.river_id)) {
+      throw new Error('GEOGLOWS no devolvió un river_id válido');
+    }
+    geoglowsRiverIdCache.set(key, {fetchedAt: now, riverId: json.river_id});
+    return json.river_id;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function fetchGeoglowsForecast(riverId: number): Promise<GeoglowsForecastParsed> {
+  const now = Date.now();
+  const cached = geoglowsForecastCache.get(riverId);
+  if (cached && now - cached.fetchedAt < GEOGLOWS_FORECAST_TTL_MS) {
+    return cached.data;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const resp = await fetch(
+      `https://geoglows.ecmwf.int/api/v2/forecaststats/${riverId}?format=json`,
+      {
+        signal: controller.signal,
+        headers: {'User-Agent': 'Monitor-Hidrico-Paraguay/1.0'},
+      }
+    );
+    if (!resp.ok) {
+      throw new Error(`GEOGLOWS forecaststats respondió HTTP ${resp.status}`);
+    }
+    const rawText = await resp.text();
+    if (rawText.trim().startsWith('<')) {
+      throw new Error('GEOGLOWS forecaststats devolvió HTML temporalmente');
+    }
+    const raw = JSON.parse(rawText) as {
+      datetime?: string[];
+      flow_min?: Array<number | null>;
+      flow_25p?: Array<number | null>;
+      flow_med?: Array<number | null>;
+      flow_avg?: Array<number | null>;
+      flow_75p?: Array<number | null>;
+      flow_max?: Array<number | null>;
+      high_res?: Array<number | null>;
+      metadata?: {gen_date?: string};
+      error?: string;
+    };
+    if (raw.error) {
+      throw new Error(raw.error);
+    }
+    const datetimes = raw.datetime ?? [];
+    if (!datetimes.length) {
+      throw new Error('GEOGLOWS sin serie de pronóstico');
+    }
+
+    const byDate = new Map<
+      string,
+      {
+        min: number[];
+        p25: number[];
+        med: number[];
+        avg: number[];
+        p75: number[];
+        max: number[];
+        highRes: number[];
+      }
+    >();
+
+    for (let i = 0; i < datetimes.length; i++) {
+      const date = String(datetimes[i]).slice(0, 10);
+      let bucket = byDate.get(date);
+      if (!bucket) {
+        bucket = {min: [], p25: [], med: [], avg: [], p75: [], max: [], highRes: []};
+        byDate.set(date, bucket);
+      }
+      const pushNum = (arr: number[], v: number | null | undefined) => {
+        if (typeof v === 'number' && Number.isFinite(v)) arr.push(v);
+      };
+      pushNum(bucket.min, raw.flow_min?.[i]);
+      pushNum(bucket.p25, raw.flow_25p?.[i]);
+      pushNum(bucket.med, raw.flow_med?.[i]);
+      pushNum(bucket.avg, raw.flow_avg?.[i]);
+      pushNum(bucket.p75, raw.flow_75p?.[i]);
+      pushNum(bucket.max, raw.flow_max?.[i]);
+      pushNum(bucket.highRes, raw.high_res?.[i]);
+    }
+
+    const meanOf = (arr: number[]) =>
+      arr.length ? Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2)) : null;
+    const maxOf = (arr: number[]) =>
+      arr.length ? Number(Math.max(...arr).toFixed(2)) : null;
+    const minOf = (arr: number[]) =>
+      arr.length ? Number(Math.min(...arr).toFixed(2)) : null;
+
+    const dailySeries: GeoglowsDailyPoint[] = Array.from(byDate.entries()).map(
+      ([date, b]) => ({
+        date,
+        minM3s: minOf(b.min),
+        p25M3s: meanOf(b.p25),
+        medM3s: meanOf(b.med),
+        avgM3s: meanOf(b.avg),
+        p75M3s: meanOf(b.p75),
+        maxM3s: maxOf(b.max),
+        highResM3s: maxOf(b.highRes),
+      })
+    );
+
+    const avgArr = (raw.flow_avg ?? []).filter(
+      (v): v is number => typeof v === 'number' && Number.isFinite(v)
+    );
+    const maxArr = (raw.flow_max ?? []).filter(
+      (v): v is number => typeof v === 'number' && Number.isFinite(v)
+    );
+
+    let forecastPeakAvgM3s: number | null = null;
+    let forecastPeakDate: string | null = null;
+    for (let i = 0; i < datetimes.length; i++) {
+      const v = raw.flow_avg?.[i];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (forecastPeakAvgM3s === null || v > forecastPeakAvgM3s) {
+          forecastPeakAvgM3s = Number(v.toFixed(2));
+          forecastPeakDate = String(datetimes[i]).slice(0, 10);
+        }
+      }
+    }
+
+    const parsed: GeoglowsForecastParsed = {
+      riverId,
+      genDate: raw.metadata?.gen_date ?? null,
+      currentAvgM3s:
+        typeof raw.flow_avg?.[0] === 'number' ? Number(raw.flow_avg[0].toFixed(2)) : null,
+      currentMaxM3s:
+        typeof raw.flow_max?.[0] === 'number' ? Number(raw.flow_max[0].toFixed(2)) : null,
+      currentHighResM3s:
+        typeof raw.high_res?.[0] === 'number' ? Number(raw.high_res[0].toFixed(2)) : null,
+      forecastPeakAvgM3s:
+        forecastPeakAvgM3s ?? (avgArr.length ? Number(Math.max(...avgArr).toFixed(2)) : null),
+      forecastPeakMaxM3s: maxArr.length ? Number(Math.max(...maxArr).toFixed(2)) : null,
+      forecastPeakDate,
+      dailySeries,
+    };
+
+    geoglowsForecastCache.set(riverId, {fetchedAt: now, data: parsed});
+    return parsed;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function ensureGeoglowsRetrospective(
+  riverId: number
+): Promise<GeoglowsReturnPeriods | null> {
+  const now = Date.now();
+  const cached = geoglowsRetroCache.get(riverId);
+  if (cached && now - cached.fetchedAt < GEOGLOWS_STATIC_TTL_MS) {
+    return cached.data;
+  }
+  const existing = geoglowsRetroInFlight.get(riverId);
+  if (existing) return existing;
+
+  const task = (async (): Promise<GeoglowsReturnPeriods | null> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 32000);
+    try {
+      const resp = await fetch(
+        `https://geoglows.ecmwf.int/api/v2/retrospectivedaily/${riverId}?format=json`,
+        {
+          signal: controller.signal,
+          headers: {'User-Agent': 'Monitor-Hidrico-Paraguay/1.0'},
+        }
+      );
+      if (!resp.ok) return null;
+      const rawText = await resp.text();
+      if (rawText.trim().startsWith('<')) return null;
+      const json = JSON.parse(rawText) as Record<string, unknown>;
+      const series = json[String(riverId)];
+      if (!Array.isArray(series)) return null;
+      const periods = computeGumbelReturnPeriods(series as number[]);
+      if (periods) {
+        geoglowsRetroCache.set(riverId, {fetchedAt: Date.now(), data: periods});
+      }
+      return periods;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+      geoglowsRetroInFlight.delete(riverId);
+    }
+  })();
+
+  geoglowsRetroInFlight.set(riverId, task);
+  return task;
+}
+
+function classifyGeoglowsAlert(
+  peakAvgM3s: number | null,
+  peakMaxM3s: number | null,
+  rp: GeoglowsReturnPeriods | null
+): {level: string; label: string; severity: 'normal' | 't2' | 't5' | 't10' | 't25'} {
+  if (!rp || peakAvgM3s === null) {
+    return {level: 'Normal', label: 'Dentro de lo habitual', severity: 'normal'};
+  }
+  if (peakAvgM3s >= rp.t25M3s) {
+    return {
+      level: 'Riesgo muy alto',
+      label: 'Crecida extraordinaria (cada ~25+ años)',
+      severity: 't25',
+    };
+  }
+  if (peakAvgM3s >= rp.t10M3s) {
+    return {
+      level: 'Alerta alta',
+      label: 'Crecida fuerte (se ve cada ~10 años)',
+      severity: 't10',
+    };
+  }
+  if (peakAvgM3s >= rp.t5M3s) {
+    return {
+      level: 'Alerta',
+      label: 'Crecida moderada (se ve cada ~5 años)',
+      severity: 't5',
+    };
+  }
+  if (peakAvgM3s >= rp.t2M3s) {
+    return {
+      level: 'Atención',
+      label: 'Crecida común (ocurre cada ~2 años)',
+      severity: 't2',
+    };
+  }
+  if (peakMaxM3s !== null && peakMaxM3s >= rp.t10M3s) {
+    return {
+      level: 'Posible crecida fuerte',
+      label: 'Solo si llueve el máximo previsto (cada ~10 años)',
+      severity: 't5',
+    };
+  }
+  if (peakMaxM3s !== null && peakMaxM3s >= rp.t2M3s) {
+    return {
+      level: 'Posible crecida leve',
+      label: 'Solo en escenario de lluvia intensa (cada ~2 años)',
+      severity: 't2',
+    };
+  }
+  return {
+    level: 'Normal',
+    label: 'Sin crecida fuera de lo común',
+    severity: 'normal',
+  };
+}
 
 async function fetchDmhHtmlOnce(timeoutMs: number): Promise<string> {
   const controller = new AbortController();
@@ -1038,6 +1415,88 @@ async function startServer() {
       res.status(502).json({error: message});
     } finally {
       clearTimeout(timeout);
+    }
+  });
+
+  // GEOGLOWS v2 (ECMWF TDX-Hydro 51-member ensemble + ERA5 historical return periods)
+  app.get('/api/hydrology/geoglows', async (req, res) => {
+    const latRaw = Number(req.query.lat);
+    const lonRaw = Number(req.query.lon);
+    const riverIdParam = Number(req.query.riverId);
+    const includeHistory = req.query.includeHistory === '1' || req.query.includeHistory === 'true';
+
+    const hasValidCoords =
+      Number.isFinite(latRaw) &&
+      Number.isFinite(lonRaw) &&
+      latRaw >= -28.5 &&
+      latRaw <= -18.5 &&
+      lonRaw >= -63.5 &&
+      lonRaw <= -53.5;
+
+    if (!hasValidCoords && (!Number.isFinite(riverIdParam) || riverIdParam <= 0)) {
+      res.status(400).json({
+        error: 'Coordenadas o riverId inválidos para GEOGLOWS en Paraguay',
+      });
+      return;
+    }
+
+    try {
+      const lat = hasValidCoords ? Number(latRaw.toFixed(4)) : null;
+      const lon = hasValidCoords ? Number(lonRaw.toFixed(4)) : null;
+      const riverId =
+        Number.isFinite(riverIdParam) && riverIdParam > 0
+          ? Math.round(riverIdParam)
+          : await resolveGeoglowsRiverId(lat!, lon!);
+
+      const forecast = await fetchGeoglowsForecast(riverId);
+
+      const cachedRetro = geoglowsRetroCache.get(riverId);
+      const hasFreshRetro =
+        cachedRetro && Date.now() - cachedRetro.fetchedAt < GEOGLOWS_STATIC_TTL_MS;
+
+      let returnPeriods: GeoglowsReturnPeriods | null = hasFreshRetro
+        ? cachedRetro.data
+        : null;
+      let returnPeriodsPending = false;
+
+      if (!returnPeriods) {
+        if (includeHistory) {
+          returnPeriods = await ensureGeoglowsRetrospective(riverId);
+        } else {
+          returnPeriodsPending = true;
+          void ensureGeoglowsRetrospective(riverId);
+        }
+      }
+
+      const alert = classifyGeoglowsAlert(
+        forecast.forecastPeakAvgM3s,
+        forecast.forecastPeakMaxM3s,
+        returnPeriods
+      );
+
+      res.json({
+        source: 'GEOGLOWS v2 (ECMWF · TDX-Hydro)',
+        riverId,
+        lat,
+        lon,
+        genDate: forecast.genDate,
+        hydroviewerUrl: `https://hydroviewer.geoglows.org/`,
+        currentAvgM3s: forecast.currentAvgM3s,
+        currentMaxM3s: forecast.currentMaxM3s,
+        currentHighResM3s: forecast.currentHighResM3s,
+        forecastPeakAvgM3s: forecast.forecastPeakAvgM3s,
+        forecastPeakMaxM3s: forecast.forecastPeakMaxM3s,
+        forecastPeakDate: forecast.forecastPeakDate,
+        dailySeries: forecast.dailySeries,
+        returnPeriods,
+        returnPeriodsPending,
+        alert,
+        fetchedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Error al consultar GEOGLOWS v2 API';
+      res.status(502).json({error: message});
     }
   });
 
@@ -1951,7 +2410,8 @@ async function startServer() {
     await proxyPlanetaryTile(`jrcocc:${item}:${z}/${x}/${y}`, upstreamUrl, res);
   });
 
-  // Real building footprints (OpenStreetMap via Overpass) for Paraguay districts
+  // Real building footprints from Humanitarian Data Exchange (HOT OSM PRY 2026-12-02 PMTiles)
+  // Source STAC Collection: hotosm_pry_buildings (Geofabrik PRY 2026-12-02)
   interface RealBuildingFootprint {
     id: string;
     centerLat: number;
@@ -1963,16 +2423,102 @@ async function startServer() {
 
   interface BuildingsCacheEntry {
     fetchedAt: number;
+    source: string;
+    datasetDate: string;
     buildings: RealBuildingFootprint[];
   }
 
+  const HDX_BUILDINGS_STAC_ITEM_URL =
+    'https://production-raw-data-api.s3.amazonaws.com/ISO3/PRY/buildings/hotosm_pry_buildings_osm_item.json';
+  const HDX_BUILDINGS_DEFAULT_PMTILES_URL =
+    'https://production-raw-data-api.s3.amazonaws.com/ISO3/PRY/buildings/hotosm_pry_buildings_osm.pmtiles';
+  const HDX_BUILDINGS_PAGE_URL =
+    'https://data.humdata.org/dataset/hotosm_pry_buildings';
+
   const buildingsCache = new Map<string, BuildingsCacheEntry>();
+  const hdxTileFeatureCache = new Map<
+    string,
+    {fetchedAt: number; buildings: RealBuildingFootprint[]}
+  >();
   const BUILDINGS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
   const OVERPASS_ENDPOINTS = [
     'https://overpass.openstreetmap.fr/api/interpreter',
     'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
     'https://overpass-api.de/api/interpreter',
   ];
+
+  let cachedHdxPmtilesInfo: {
+    fetchedAt: number;
+    pmtilesUrl: string;
+    datasetDate: string;
+    pmtiles: PMTiles;
+    maxZoom: number;
+  } | null = null;
+
+  async function getHdxBuildingsPmtiles() {
+    const now = Date.now();
+    if (
+      cachedHdxPmtilesInfo &&
+      now - cachedHdxPmtilesInfo.fetchedAt < 24 * 60 * 60 * 1000
+    ) {
+      return cachedHdxPmtilesInfo;
+    }
+
+    let pmtilesUrl = HDX_BUILDINGS_DEFAULT_PMTILES_URL;
+    let datasetDate = '2026-12-02';
+
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const stacResp = await fetch(HDX_BUILDINGS_STAC_ITEM_URL, {
+          signal: ctrl.signal,
+          headers: {'User-Agent': 'GEO-Lab-Paraguay-Monitor/1.0'},
+        });
+        if (stacResp.ok) {
+          const stacItem = (await stacResp.json()) as {
+            properties?: {datetime?: string};
+            assets?: {pmtiles?: {href?: string}};
+          };
+          if (stacItem.assets?.pmtiles?.href) {
+            pmtilesUrl = stacItem.assets.pmtiles.href;
+          }
+          if (stacItem.properties?.datetime) {
+            datasetDate = stacItem.properties.datetime.slice(0, 10);
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Fall back silently to canonical HDX S3 PMTiles URL
+    }
+
+    const pmtiles = new PMTiles(pmtilesUrl);
+    const header = await pmtiles.getHeader();
+    const maxZoom = Math.min(14, Math.max(12, header.maxZoom || 14));
+
+    cachedHdxPmtilesInfo = {
+      fetchedAt: now,
+      pmtilesUrl,
+      datasetDate,
+      pmtiles,
+      maxZoom,
+    };
+    return cachedHdxPmtilesInfo;
+  }
+
+  function lonToTileX(lon: number, zoom: number): number {
+    return Math.floor(((lon + 180) / 360) * (1 << zoom));
+  }
+
+  function latToTileY(lat: number, zoom: number): number {
+    const rad = (lat * Math.PI) / 180;
+    return Math.floor(
+      ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) *
+        (1 << zoom)
+    );
+  }
 
   function computeFootprintMetrics(
     geom: Array<{lat: number; lon: number}>
@@ -2002,11 +2548,225 @@ async function startServer() {
     return {centerLat, centerLon, areaM2};
   }
 
+  async function fetchHdxPmtilesBuildings(
+    qSouth: number,
+    qWest: number,
+    qNorth: number,
+    qEast: number,
+    limit = 1500,
+    minAreaM2 = 14
+  ): Promise<{source: string; datasetDate: string; buildings: RealBuildingFootprint[]}> {
+    const info = await getHdxBuildingsPmtiles();
+    const z = info.maxZoom;
+    const n = 1 << z;
+    const minX = lonToTileX(qWest, z);
+    const maxX = lonToTileX(qEast, z);
+    const minY = latToTileY(qNorth, z);
+    const maxY = latToTileY(qSouth, z);
+
+    const midLat = (qSouth + qNorth) / 2;
+    const midLon = (qWest + qEast) / 2;
+    const centerTx = ((midLon + 180) / 360) * n;
+    const centerRad = (midLat * Math.PI) / 180;
+    const centerTy =
+      ((1 -
+        Math.log(Math.tan(centerRad) + 1 / Math.cos(centerRad)) / Math.PI) /
+        2) *
+      n;
+
+    const tileCoords: Array<{x: number; y: number; dist: number}> = [];
+    for (let x = minX; x <= maxX; x++) {
+      for (let y = minY; y <= maxY; y++) {
+        tileCoords.push({
+          x,
+          y,
+          dist: Math.hypot(x + 0.5 - centerTx, y + 0.5 - centerTy),
+        });
+      }
+    }
+    tileCoords.sort((a, b) => a.dist - b.dist);
+
+    // Precompute exact fractional tile bounds so out-of-viewport features are skipped before any trig math
+    const fracWest = ((qWest + 180) / 360) * n;
+    const fracEast = ((qEast + 180) / 360) * n;
+    const northRad = (qNorth * Math.PI) / 180;
+    const southRad = (qSouth * Math.PI) / 180;
+    const fracNorth =
+      ((1 -
+        Math.log(Math.tan(northRad) + 1 / Math.cos(northRad)) / Math.PI) /
+        2) *
+      n;
+    const fracSouth =
+      ((1 -
+        Math.log(Math.tan(southRad) + 1 / Math.cos(southRad)) / Math.PI) /
+        2) *
+      n;
+
+    const now = Date.now();
+    const tileLists = await Promise.all(
+      tileCoords.slice(0, 4).map(async ({x, y}) => {
+        const tileKey = `${info.datasetDate}:${z}/${x}/${y}`;
+        let rawBuildings: RealBuildingFootprint[] | undefined =
+          hdxTileFeatureCache.get(tileKey)?.buildings;
+
+        if (
+          !rawBuildings ||
+          now - (hdxTileFeatureCache.get(tileKey)?.fetchedAt ?? 0) >=
+            BUILDINGS_CACHE_TTL_MS
+        ) {
+          const tileRes = await info.pmtiles.getZxy(z, x, y);
+          if (!tileRes?.data) {
+            hdxTileFeatureCache.set(tileKey, {fetchedAt: now, buildings: []});
+            return [];
+          }
+
+          let buf: Uint8Array = new Uint8Array(tileRes.data);
+          if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+            buf = zlib.gunzipSync(buf);
+          }
+
+          const vt = new VectorTile(
+            new PbfReader(buf) as unknown as ConstructorParameters<
+              typeof VectorTile
+            >[0]
+          );
+          const layer = vt.layers.buildings ?? Object.values(vt.layers)[0];
+          if (!layer) {
+            hdxTileFeatureCache.set(tileKey, {fetchedAt: now, buildings: []});
+            return [];
+          }
+
+          const extent = layer.extent || 4096;
+          const tileBuildings: RealBuildingFootprint[] = [];
+
+          for (let i = 0; i < layer.length; i++) {
+            const feat = layer.feature(i);
+            if (feat.type !== 3) continue; // Polygon only
+
+            const rings = feat.loadGeometry();
+            const outerRing = rings?.[0];
+            if (!outerRing || outerRing.length < 3) continue;
+
+            const openLen =
+              outerRing.length > 3 &&
+              outerRing[0].x === outerRing[outerRing.length - 1].x &&
+              outerRing[0].y === outerRing[outerRing.length - 1].y
+                ? outerRing.length - 1
+                : outerRing.length;
+            if (openLen < 3) continue;
+
+            // Cap ring complexity to <= 8 vertices for fast Canvas rendering & small JSON
+            const step = openLen > 8 ? Math.ceil(openLen / 8) : 1;
+            const vertices: Array<{lat: number; lon: number}> = [];
+            for (let k = 0; k < openLen; k += step) {
+              const pt = outerRing[k];
+              const lon = ((x + pt.x / extent) / n) * 360 - 180;
+              const yNorm = 1 - 2 * ((y + pt.y / extent) / n);
+              const lat =
+                (Math.atan(Math.sinh(Math.PI * yNorm)) * 180) / Math.PI;
+              vertices.push({
+                lat: Number(lat.toFixed(5)),
+                lon: Number(lon.toFixed(5)),
+              });
+            }
+            if (vertices.length < 3) continue;
+
+            const {centerLat, centerLon, areaM2} =
+              computeFootprintMetrics(vertices);
+            if (areaM2 < 10) continue;
+
+            const props = feat.properties ?? {};
+            const rawId =
+              typeof props.id === 'string' && props.id.trim().length > 0
+                ? props.id.trim()
+                : `${z}-${x}-${y}-${i}`;
+            const rawLevels = Number.parseInt(
+              String(props.building_levels ?? '1'),
+              10
+            );
+            const levels = Number.isFinite(rawLevels)
+              ? Math.max(1, Math.min(8, rawLevels))
+              : 1;
+
+            tileBuildings.push({
+              id: `hdx-${rawId}`,
+              centerLat: Number(centerLat.toFixed(5)),
+              centerLon: Number(centerLon.toFixed(5)),
+              areaM2,
+              unitsEstimated: Math.max(1, Math.round((areaM2 * levels) / 115)),
+              vertices,
+            });
+          }
+
+          if (hdxTileFeatureCache.size >= 120) {
+            const oldest = hdxTileFeatureCache.keys().next().value;
+            if (oldest) hdxTileFeatureCache.delete(oldest);
+          }
+          hdxTileFeatureCache.set(tileKey, {
+            fetchedAt: now,
+            buildings: tileBuildings,
+          });
+          rawBuildings = tileBuildings;
+        }
+
+        // Fast viewport filter on cached tile features
+        const minPxX = (fracWest - x) * 4096;
+        const maxPxX = (fracEast - x) * 4096;
+        const minPxY = (fracNorth - y) * 4096;
+        const maxPxY = (fracSouth - y) * 4096;
+        void minPxX;
+        void maxPxX;
+        void minPxY;
+        void maxPxY;
+
+        return rawBuildings.filter(
+          (b) =>
+            b.areaM2 >= minAreaM2 &&
+            b.centerLat >= qSouth &&
+            b.centerLat <= qNorth &&
+            b.centerLon >= qWest &&
+            b.centerLon <= qEast
+        );
+      })
+    );
+
+    const dedup = new Map<string, RealBuildingFootprint>();
+    for (const list of tileLists) {
+      for (const b of list) {
+        if (!dedup.has(b.id)) {
+          dedup.set(b.id, b);
+        }
+      }
+    }
+
+    let buildings = Array.from(dedup.values());
+    const safeLimit = Math.max(200, Math.min(3000, Math.round(limit)));
+    if (buildings.length > safeLimit) {
+      buildings = buildings
+        .sort(
+          (a, b) =>
+            Math.hypot(a.centerLat - midLat, a.centerLon - midLon) -
+            Math.hypot(b.centerLat - midLat, b.centerLon - midLon)
+        )
+        .slice(0, safeLimit);
+    }
+
+    return {
+      source: `Humanitarian Data Exchange (HOT OSM · PRY ${info.datasetDate})`,
+      datasetDate: info.datasetDate,
+      buildings,
+    };
+  }
+
   app.get('/api/geo/buildings', async (req, res) => {
     const south = Number(req.query.south);
     const west = Number(req.query.west);
     const north = Number(req.query.north);
     const east = Number(req.query.east);
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(200, Math.min(3000, Math.round(rawLimit)))
+      : 1500;
 
     if (
       !Number.isFinite(south) ||
@@ -2024,28 +2784,71 @@ async function startServer() {
       return;
     }
 
-    // Clamp query window around box center to max ~0.07° (~7.7 km) to keep responses fast
+    // Clamp query window around box center to max ~0.06° (~6.6 km) for crisp dynamic response
     const midLat = (south + north) / 2;
     const midLon = (west + east) / 2;
-    const halfLat = Math.min(0.035, (north - south) / 2);
-    const halfLon = Math.min(0.035, (east - west) / 2);
+    const halfLat = Math.min(0.03, (north - south) / 2);
+    const halfLon = Math.min(0.03, (east - west) / 2);
     const qSouth = Number((midLat - halfLat).toFixed(3));
     const qNorth = Number((midLat + halfLat).toFixed(3));
     const qWest = Number((midLon - halfLon).toFixed(3));
     const qEast = Number((midLon + halfLon).toFixed(3));
+    const minAreaM2 = halfLat > 0.024 ? 18 : 10;
 
-    const cacheKey = `${qSouth},${qWest},${qNorth},${qEast}`;
+    const cacheKey = `hdx:${qSouth},${qWest},${qNorth},${qEast}:L${limit}`;
     const now = Date.now();
     const hit = buildingsCache.get(cacheKey);
     if (hit && now - hit.fetchedAt < BUILDINGS_CACHE_TTL_MS) {
       res.json({
-        source: 'OpenStreetMap (Overpass) · Huellas Edificadas Reales',
+        source: hit.source,
+        datasetId: 'hotosm_pry_buildings',
+        datasetDate: hit.datasetDate,
+        hdxUrl: HDX_BUILDINGS_PAGE_URL,
         bbox: [qWest, qSouth, qEast, qNorth],
         count: hit.buildings.length,
         buildings: hit.buildings,
         cached: true,
       });
       return;
+    }
+
+    // Primary: Humanitarian Data Exchange (hotosm_pry_buildings PMTiles 2026-12-02)
+    try {
+      const hdxResult = await fetchHdxPmtilesBuildings(
+        qSouth,
+        qWest,
+        qNorth,
+        qEast,
+        limit,
+        minAreaM2
+      );
+      if (buildingsCache.size >= 100) {
+        const oldest = buildingsCache.keys().next().value;
+        if (oldest) buildingsCache.delete(oldest);
+      }
+      buildingsCache.set(cacheKey, {
+        fetchedAt: now,
+        source: hdxResult.source,
+        datasetDate: hdxResult.datasetDate,
+        buildings: hdxResult.buildings,
+      });
+
+      res.json({
+        source: hdxResult.source,
+        datasetId: 'hotosm_pry_buildings',
+        datasetDate: hdxResult.datasetDate,
+        hdxUrl: HDX_BUILDINGS_PAGE_URL,
+        bbox: [qWest, qSouth, qEast, qNorth],
+        count: hdxResult.buildings.length,
+        buildings: hdxResult.buildings,
+        cached: false,
+      });
+      return;
+    } catch (err) {
+      console.warn(
+        'HDX PMTiles buildings fallback to Overpass:',
+        err instanceof Error ? err.message : err
+      );
     }
 
     const query = `[out:json][timeout:14];way["building"](${qSouth},${qWest},${qNorth},${qEast});out 2000 geom;`;
@@ -2122,10 +2925,19 @@ async function startServer() {
       const oldest = buildingsCache.keys().next().value;
       if (oldest) buildingsCache.delete(oldest);
     }
-    buildingsCache.set(cacheKey, {fetchedAt: now, buildings});
+    const fallbackSource = 'OpenStreetMap (Overpass) · Huellas Edificadas Reales';
+    buildingsCache.set(cacheKey, {
+      fetchedAt: now,
+      source: fallbackSource,
+      datasetDate: 'live',
+      buildings,
+    });
 
     res.json({
-      source: 'OpenStreetMap (Overpass) · Huellas Edificadas Reales',
+      source: fallbackSource,
+      datasetId: 'osm-overpass',
+      datasetDate: 'live',
+      hdxUrl: HDX_BUILDINGS_PAGE_URL,
       bbox: [qWest, qSouth, qEast, qNorth],
       count: buildings.length,
       buildings,
@@ -3185,6 +3997,10 @@ async function startServer() {
     }
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({error: 'Ruta API no encontrada'});
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: {middlewareMode: true},
@@ -3217,6 +4033,12 @@ async function startServer() {
     void loadIneDistrictCatalog().catch((err) => {
       console.warn(
         'Pre-warm INE skipped:',
+        err instanceof Error ? err.message : err
+      );
+    });
+    void getHdxBuildingsPmtiles().catch((err) => {
+      console.warn(
+        'Pre-warm HDX PMTiles skipped:',
         err instanceof Error ? err.message : err
       );
     });

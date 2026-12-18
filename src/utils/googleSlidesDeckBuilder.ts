@@ -172,7 +172,7 @@ export function buildHybridSlidesContent(
         '• Copernicus Sentinel-2 L2A (óptico 10–20 m) y Sentinel-1 RTC (radar SAR) vía Planetary Computer STAC.\n• JRC Global Surface Water (1984–2021): máscara de agua permanente.\n• AWS Terrarium / NASA SRTM (~30 m/px) para elevación y pendiente.',
       thirdTitle: 'Territorio y Sociedad',
       thirdBody:
-        '• INE / DGEEC Paraguay: límites distritales oficiales (ADM2 vía geoBoundaries) y datos censales.\n• OpenStreetMap (Overpass / Nominatim): cauces, cruces viales y edificios.\n• Google Open Buildings v3 y Google Sheets/Excel para refugios.',
+        '• INE / DGEEC Paraguay: límites distritales oficiales (ADM2 vía geoBoundaries) y datos censales.\n• Humanitarian Data Exchange (HOT OSM · hotosm_pry_buildings 2026-12-02): huellas edilicias vía PMTiles.\n• OpenStreetMap (Overpass) para cauces/cruces y Google Sheets/Excel para refugios.',
       speakerNotes:
         'Enfatizar que no se usan datos simulados de relleno: cada estación DMH, escena satelital y límite censal se obtiene de fuentes públicas verificables.',
     },
@@ -269,7 +269,7 @@ export function buildHybridSlidesContent(
       layout: 'two-col',
       leftTitle: 'Viviendas y Demografía (INE 2022)',
       leftBody:
-        `• Evalúa huellas reales de edificios (OSM Overpass) e importación local de Google Open Buildings v3 (.shp, .geojson, .csv).\n• Cruza edificios en riesgo Crítico/Alto con tasas del Censo INE/DGEEC para estimar población expuesta.${
+        `• Evalúa huellas edilicias HDX (hotosm_pry_buildings 2026-12-02 vía PMTiles) e importación local (.shp, .geojson, .csv).\n• Cruza edificios en riesgo Crítico/Alto con tasas del Censo INE/DGEEC para estimar población expuesta.${
           ineStats
             ? `\n• Censo ${activeDistrictName}: ${ineStats.populationTotal.toLocaleString('es-PY')} hab. (${ineStats.totalDwellings.toLocaleString('es-PY')} viviendas).`
             : ''

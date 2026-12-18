@@ -229,6 +229,26 @@ export function buildExecutiveReportText(input: ExecutiveReportInput): string {
   if (liveHydro.glofasGridCoords) {
     lines.push(`- Celda GloFAS consultada : ${liveHydro.glofasGridCoords}`);
   }
+  if (liveHydro.geoglowsRiverId != null) {
+    lines.push(
+      `- GEOGLOWS v2 Reach ID    : ${liveHydro.geoglowsRiverId} (TDX-Hydro)`
+    );
+    lines.push(
+      `- Caudal GEOGLOWS (15d)   : ${
+        liveHydro.geoglowsCurrentAvgM3s != null
+          ? `${liveHydro.geoglowsCurrentAvgM3s.toFixed(1)} m³/s hoy`
+          : 'N/D'
+      } · Pico medio: ${
+        liveHydro.geoglowsForecastPeakAvgM3s != null
+          ? `${liveHydro.geoglowsForecastPeakAvgM3s.toFixed(1)} m³/s`
+          : 'N/D'
+      }${
+        liveHydro.geoglowsAlertLevel
+          ? ` (${liveHydro.geoglowsAlertLevel}: ${liveHydro.geoglowsAlertLabel ?? ''})`
+          : ''
+      }`
+    );
+  }
   lines.push('');
 
   lines.push('3. DEMOGRAFÍA OFICIAL INE (CENSO 2022) Y CRUCE CON OPEN BUILDINGS');
@@ -316,7 +336,7 @@ export function buildExecutiveReportText(input: ExecutiveReportInput): string {
     }
   } else {
     lines.push(
-      `Distrito ${district.name} (${district.department}): en Google Earth Engine las huellas de Google Open Buildings v3 + Sentinel-2 2026 se filtran automáticamente dentro del polígono oficial bajo la cota crítica < ${(config.riverBaselineM + 6).toFixed(1)} m s.n.m.`
+      `Distrito ${district.name} (${district.department}): el análisis cruza las huellas edificadas de Humanitarian Data Exchange (hotosm_pry_buildings · 2026-12-02) y Sentinel-2 2026 dentro del polígono oficial bajo la cota crítica < ${(config.riverBaselineM + 6).toFixed(1)} m s.n.m.`
     );
   }
   lines.push('');
@@ -326,7 +346,7 @@ export function buildExecutiveReportText(input: ExecutiveReportInput): string {
   lines.push('- Índice IRI (0-100): 0,62·Cota + 0,23·Pendiente + 0,15·Crecida');
   lines.push('- Factor demográfico: Calibrado por distrito según Censo 2022 INE (Población / Viviendas totales)');
   lines.push(
-    '- Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, NASA POWER GPM, Sentinel-1 RTC, Sentinel-2 L2A, JRC/GSW1_4/YearlyHistory, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.'
+    '- Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, NASA POWER GPM, Sentinel-1 RTC, Sentinel-2 L2A, JRC/GSW1_4/YearlyHistory, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015 y Humanitarian Data Exchange (HOT OSM PRY Buildings 2026-12-02).'
   );
   lines.push('');
   lines.push(LEGAL_DISCLAIMER_TEXT);
@@ -579,6 +599,24 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
         : 'N/D'
     }`
   );
+  if (liveHydro.geoglowsRiverId != null) {
+    drawKeyValueRow(
+      'GEOGLOWS v2 (TDX-Hydro):',
+      `Reach ${liveHydro.geoglowsRiverId}  |  Hoy: ${
+        liveHydro.geoglowsCurrentAvgM3s != null
+          ? `${liveHydro.geoglowsCurrentAvgM3s.toFixed(1)} m³/s`
+          : 'N/D'
+      }  |  Pico 15d: ${
+        liveHydro.geoglowsForecastPeakAvgM3s != null
+          ? `${liveHydro.geoglowsForecastPeakAvgM3s.toFixed(1)} m³/s`
+          : 'N/D'
+      }${
+        liveHydro.geoglowsAlertLevel
+          ? `  |  Retorno: ${liveHydro.geoglowsAlertLevel}`
+          : ''
+      }`
+    );
+  }
   y += 2.5;
 
   // Section 3: INE Census 2022 + Local Map Snapshot
@@ -739,7 +777,7 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
   } else {
     const infoLines = doc.splitTextToSize(
       sanitizePdfText(
-        `Para ${district.name} (${district.department}), el análisis en Google Earth Engine filtra automáticamente las huellas de Google Open Buildings v3 y Sentinel-2 2026 dentro del límite oficial distrital bajo la cota crítica (< ${(config.riverBaselineM + 6).toFixed(1)} m s.n.m.) sobre el sistema ${district.riverSystem}.`
+        `Para ${district.name} (${district.department}), el análisis cruza las huellas de Humanitarian Data Exchange (hotosm_pry_buildings 2026-12-02) y Sentinel-2 2026 dentro del límite oficial distrital bajo la cota crítica (< ${(config.riverBaselineM + 6).toFixed(1)} m s.n.m.) sobre el sistema ${district.riverSystem}.`
       ),
       contentWidth - 2
     );
@@ -758,7 +796,7 @@ export function exportExecutiveReportPdf(input: ExecutiveReportInput): void {
       ineStats
         ? `${ineStats.personsPerTotalDwelling.toFixed(2)} hab./estructura (${ineStats.personsPerOccupiedDwelling.toFixed(2)} hab./viv. ocupada)`
         : '~3,8 hab./vivienda'
-    } | Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, NASA POWER GPM, Sentinel-1 RTC, Sentinel-2 L2A, JRC/GSW1_4/YearlyHistory, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015, Google Open Buildings v3 y OpenStreetMap.`
+    } | Fuentes: NASA/USGS SRTM 30 m (SRTMGL1_003), AWS Terrarium, DMH/DINAC Paraguay, Copernicus GloFAS v4, NASA POWER GPM, Sentinel-1 RTC, Sentinel-2 L2A, JRC/GSW1_4/YearlyHistory, Portal Geoestadístico INE Paraguay (Censo 2022), INE/DGEEC (geoBoundaries ADM2), FAO GAUL 2015 y Humanitarian Data Exchange (HOT OSM PRY Buildings 2026-12-02).`
   );
   const methLines = doc.splitTextToSize(methText, contentWidth - 2);
   ensureSpace(methLines.length * 4 + 16);

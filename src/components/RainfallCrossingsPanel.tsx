@@ -9,9 +9,11 @@ import {
   CloudRain,
   Droplets,
   GitMerge,
+  Info,
   MapPin,
   RefreshCw,
   Waves,
+  X,
 } from 'lucide-react';
 import {ParaguayDistrict} from '../data/paraguayDistricts';
 import {apiUrl} from '../utils/apiBase';
@@ -174,6 +176,17 @@ interface EnrichedImpactTarget {
   totalImpactHours: number | null;
   impactLabel: string;
   severity: 'Inmediato' | 'Corto plazo' | 'Monitoreo' | 'Estable';
+  methodology: {
+    effectiveRateMmH: number;
+    effectiveAntecedentMm: number;
+    catMultiplier: number;
+    rateFactor: number;
+    marginFactor: number;
+    slopeSpeedFactor: number;
+    soilWetnessFactor: number;
+    dmhAlertFactor: number;
+    scenarioMode: RainScenario;
+  };
 }
 
 interface RainfallCrossingsPanelProps {
@@ -234,9 +247,16 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
   const [basemap, setBasemap] = useState<'osm' | 'esri'>('osm');
   const [rainScenario, setRainScenario] = useState<RainScenario>('live');
   const [selectedCrossingId, setSelectedCrossingId] = useState<string | null>(null);
+  const [crossingPopupOpen, setCrossingPopupOpen] = useState<boolean>(false);
+  const [crossingPopupPixel, setCrossingPopupPixel] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  const [showMethodModal, setShowMethodModal] = useState<boolean>(false);
   const [focusScope, setFocusScope] = useState<'city' | 'district'>('city');
   const [isLargeDistrict, setIsLargeDistrict] = useState<boolean>(false);
 
+  const mapWrapperRef = useRef<HTMLDivElement | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const baseTileRef = useRef<L.TileLayer | null>(null);
@@ -485,6 +505,20 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
               : 2.8; // main river takes longer unless backwater/flash rain occurs
 
       const slopeSpeedFactor = Math.max(0.7, 1.15 - slopeDeg * 0.04);
+      const rateFactor = Math.max(0.35, 18 / Math.max(4, effectiveRateMmH));
+      const marginFactor = Math.max(0.35, (heightAboveRiverM + 2.5) / 8);
+
+      const methodology = {
+        effectiveRateMmH: Number(effectiveRateMmH.toFixed(1)),
+        effectiveAntecedentMm: Number(effectiveAntecedentMm.toFixed(1)),
+        catMultiplier,
+        rateFactor: Number(rateFactor.toFixed(2)),
+        marginFactor: Number(marginFactor.toFixed(2)),
+        slopeSpeedFactor: Number(slopeSpeedFactor.toFixed(2)),
+        soilWetnessFactor: Number(soilWetnessFactor.toFixed(2)),
+        dmhAlertFactor,
+        scenarioMode: rainScenario,
+      };
 
       if (effectiveOnsetHours === null || effectiveRateMmH < 0.25) {
         return {
@@ -497,12 +531,9 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
               ? `Lluvia leve (${liveAccum24.toFixed(1)} mm/24h)`
               : 'Sin lluvia significativa (48h)',
           severity: 'Estable' as const,
+          methodology,
         };
       }
-
-      // Intensity factor: 45 mm/h saturates low crossings much faster than 5 mm/h
-      const rateFactor = Math.max(0.35, 18 / Math.max(4, effectiveRateMmH));
-      const marginFactor = Math.max(0.35, (heightAboveRiverM + 2.5) / 8);
 
       const runoffDelayHours = Number(
         Math.max(
@@ -529,6 +560,7 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
           totalImpactHours: null,
           impactLabel: 'Cota alta (solo escorrentía pluvial)',
           severity: 'Estable' as const,
+          methodology,
         };
       }
 
@@ -543,6 +575,7 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
         totalImpactHours,
         impactLabel: `En ${formatHoursMinutes(totalImpactHours)}`,
         severity,
+        methodology,
       };
     };
 
@@ -830,6 +863,13 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
         );
         marker.on('click', () => {
           setSelectedCrossingId(cr.id);
+          setCrossingPopupOpen(true);
+          setShowMethodModal(false);
+          const map = mapRef.current;
+          if (map) {
+            const pt = map.latLngToContainerPoint([cr.lat, cr.lon]);
+            setCrossingPopupPixel({x: pt.x, y: pt.y});
+          }
         });
         marker.addTo(crGroup);
       }
@@ -849,6 +889,34 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
       null,
     [impactTargets, selectedCrossingId]
   );
+
+  // Close popup/modal cleanly on district switch
+  useEffect(() => {
+    setCrossingPopupOpen(false);
+    setShowMethodModal(false);
+  }, [district.id]);
+
+  // Keep pinned crossing popup anchored over map coordinates during pan/zoom
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !crossingPopupOpen || !selectedImpact) return;
+
+    const syncPos = () => {
+      const pt = map.latLngToContainerPoint([
+        selectedImpact.lat,
+        selectedImpact.lon,
+      ]);
+      setCrossingPopupPixel({x: pt.x, y: pt.y});
+    };
+    syncPos();
+
+    map.on('move', syncPos);
+    map.on('zoom', syncPos);
+    return () => {
+      map.off('move', syncPos);
+      map.off('zoom', syncPos);
+    };
+  }, [crossingPopupOpen, selectedImpact]);
 
   const summary = rainData?.rainSummary;
   const nasaRain = rainData?.nasaRain;
@@ -1213,7 +1281,10 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3">
-          <div className="lg:col-span-2 relative border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800">
+          <div
+            ref={mapWrapperRef}
+            className="lg:col-span-2 relative border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 overflow-hidden"
+          >
             <div ref={mapContainerRef} className="w-full h-[430px] bg-slate-100 dark:bg-slate-950 z-10" />
             {wwLoading && (
               <div className="absolute top-3 left-14 z-20 bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 rounded-md px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 shadow-xs">
@@ -1223,6 +1294,215 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
             {wwError && (
               <div className="absolute bottom-3 left-3 right-3 z-20 bg-red-50 dark:bg-red-950/90 border border-red-200 dark:border-red-800 rounded-md px-3 py-2 text-xs text-red-800 dark:text-red-200">
                 {wwError}
+              </div>
+            )}
+
+            {/* Floating Pop-up on Clicked Crossing Point with Clickable Info Icon */}
+            {crossingPopupOpen && selectedImpact && crossingPopupPixel && (() => {
+              const wrapW = mapWrapperRef.current?.clientWidth ?? 640;
+              const wrapH = mapWrapperRef.current?.clientHeight ?? 430;
+              const xPct = Math.max(
+                14,
+                Math.min(86, (crossingPopupPixel.x / Math.max(1, wrapW)) * 100)
+              );
+              const yPct = Math.max(
+                10,
+                Math.min(90, (crossingPopupPixel.y / Math.max(1, wrapH)) * 100)
+              );
+              const showBelow = yPct < 48;
+
+              return (
+                <div
+                  role="dialog"
+                  aria-label="Detalle del punto de cruce"
+                  style={{left: `${xPct}%`, top: `${yPct}%`}}
+                  className={`absolute z-[950] w-64 bg-white/98 dark:bg-slate-900/98 backdrop-blur-xs border border-slate-300 dark:border-slate-700 shadow-xl rounded-lg p-3 text-xs -translate-x-1/2 ${
+                    showBelow
+                      ? 'translate-y-3'
+                      : '-translate-y-[calc(100%+12px)]'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2 pb-1.5 mb-2 border-b border-slate-200 dark:border-slate-800">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-400">
+                        {selectedImpact.kindLabel}
+                      </div>
+                      <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                        {selectedImpact.name}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowMethodModal((prev) => !prev)}
+                        title="Ver metodología del cálculo de minutos, fuente y explicación"
+                        aria-label="Ver metodología del cálculo de minutos"
+                        className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-sky-100 hover:bg-sky-200 dark:bg-sky-900/60 dark:hover:bg-sky-800 text-sky-800 dark:text-sky-300 transition-colors cursor-pointer"
+                      >
+                        <Info className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCrossingPopupOpen(false);
+                          setShowMethodModal(false);
+                        }}
+                        aria-label="Cerrar pop-up de cruce"
+                        className="p-1 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 rounded cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">Cota SRTM:</span>
+                      <strong className="font-mono text-slate-900 dark:text-slate-100">
+                        {selectedImpact.elevM.toFixed(1)} m (
+                        {selectedImpact.heightAboveRiverM >= 0 ? '+' : ''}
+                        {selectedImpact.heightAboveRiverM.toFixed(1)} m)
+                      </strong>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">Afectación:</span>
+                      <strong className="font-mono text-sky-800 dark:text-sky-400">
+                        {selectedImpact.impactLabel}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowMethodModal(true)}
+                    className="mt-2.5 w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded border border-sky-200 dark:border-sky-800 bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/50 dark:hover:bg-sky-900/60 text-[11px] font-semibold text-sky-800 dark:text-sky-300 transition-colors cursor-pointer"
+                  >
+                    <Info className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    Cómo se calculan los minutos
+                  </button>
+                </div>
+              );
+            })()}
+
+            {/* Methodology, Sources & Short Explanation Modal */}
+            {showMethodModal && selectedImpact && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Metodología del cálculo de minutos de afectación"
+                className="fixed inset-0 z-[1200] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+                onClick={() => setShowMethodModal(false)}
+              >
+                <div
+                  className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl overflow-hidden text-xs"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-sky-100 dark:bg-sky-900/60 text-sky-800 dark:text-sky-300 shrink-0">
+                        <Info className="w-4 h-4" aria-hidden="true" />
+                      </span>
+                      <div>
+                        <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          Metodología del Cálculo de Minutos
+                        </h4>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {selectedImpact.name} · {selectedImpact.waterwayLabel}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowMethodModal(false)}
+                      aria-label="Cerrar metodología"
+                      className="p-1 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 rounded cursor-pointer"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <div className="p-4 space-y-3.5 max-h-[75vh] overflow-y-auto">
+                    <div className="rounded-lg border border-sky-200 dark:border-sky-800/70 bg-sky-50/70 dark:bg-sky-950/30 p-3 text-slate-700 dark:text-slate-300 leading-relaxed">
+                      <div className="font-semibold text-sky-900 dark:text-sky-200 mb-1">
+                        ¿Qué significa este tiempo?
+                      </div>
+                      Estima cuántos minutos u horas faltan para que la lluvia sature ese cruce o arroyo. Se calcula sumando el tiempo que tarda en empezar la lluvia más el tiempo que demora el agua en acumularse según el tamaño del cauce, la fuerza del aguacero, la altura sobre el río y si el suelo ya está mojado de días anteriores.
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 p-3 space-y-2">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        Cálculo aplicado en este punto ({selectedImpact.impactLabel})
+                      </div>
+                      <div className="font-mono text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded px-2.5 py-1.5 text-slate-800 dark:text-slate-200">
+                        Tiempo total = Inicio de lluvia + (Tipo cauce × Lluvia × Margen × Pendiente × Suelo × Nivel DMH)
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 text-[11px] font-mono text-slate-700 dark:text-slate-300">
+                        <div>
+                          Inicio lluvia:{' '}
+                          <strong>
+                            {selectedImpact.rainOnsetHours !== null
+                              ? `${Math.round(selectedImpact.rainOnsetHours * 60)} min`
+                              : 'Sin lluvia'}
+                          </strong>
+                        </div>
+                        <div>
+                          Demora escurrimiento:{' '}
+                          <strong>
+                            {selectedImpact.rainOnsetHours !== null
+                              ? `${Math.round(selectedImpact.runoffDelayHours * 60)} min`
+                              : '0 min'}
+                          </strong>
+                        </div>
+                        <div>
+                          Intensidad usada:{' '}
+                          <strong>{selectedImpact.methodology.effectiveRateMmH} mm/h</strong>
+                        </div>
+                        <div>
+                          Altura / Pendiente:{' '}
+                          <strong>
+                            +{selectedImpact.heightAboveRiverM.toFixed(1)} m ·{' '}
+                            {selectedImpact.slopeDeg.toFixed(1)}°
+                          </strong>
+                        </div>
+                        <div>
+                          Lluvia previa (7d):{' '}
+                          <strong>{selectedImpact.methodology.effectiveAntecedentMm} mm</strong>
+                        </div>
+                        <div>
+                          Factor cauce / DMH:{' '}
+                          <strong>
+                            ×{selectedImpact.methodology.catMultiplier} / ×
+                            {selectedImpact.methodology.dmhAlertFactor}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        Fuentes de datos utilizadas
+                      </div>
+                      <ul className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300 list-disc pl-4">
+                        <li>
+                          <strong>DMH / DINAC Paraguay</strong> (EMAs y pluviómetros en vivo + nivel del río).
+                        </li>
+                        <li>
+                          <strong>Pronóstico Horario de Precipitación</strong> (ventana de 48 h para inicio e intensidad en mm/h).
+                        </li>
+                        <li>
+                          <strong>NASA POWER GPM</strong> (precipitación satelital de los últimos 7 días para saturación previa del suelo).
+                        </li>
+                        <li>
+                          <strong>NASA / USGS SRTM 30 m (AWS Terrarium)</strong> (elevación del cruce y pendiente local).
+                        </li>
+                        <li>
+                          <strong>OpenStreetMap (Overpass API)</strong> (ubicación de puentes, confluencias, arroyos y ríos).
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -1292,7 +1572,18 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
                     </div>
                   </div>
                   <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded p-2">
-                    <div className="text-slate-500 dark:text-slate-400">Afectación est.</div>
+                    <div className="flex items-center justify-between gap-1 text-slate-500 dark:text-slate-400">
+                      <span>Afectación est.</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowMethodModal(true)}
+                        title="Ver metodología del cálculo de minutos y fuente"
+                        aria-label="Ver metodología del cálculo de minutos"
+                        className="text-sky-700 hover:text-sky-900 dark:text-sky-400 dark:hover:text-sky-200 cursor-pointer"
+                      >
+                        <Info className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                     <div className="font-bold text-sky-800 dark:text-sky-400">
                       {selectedImpact.impactLabel}
                     </div>
@@ -1425,6 +1716,8 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
                   key={row.id}
                   onClick={() => {
                     setSelectedCrossingId(row.id);
+                    setCrossingPopupOpen(true);
+                    setShowMethodModal(false);
                     if (mapRef.current) {
                       mapRef.current.setView([row.lat, row.lon], 14, {animate: true});
                     }
