@@ -535,7 +535,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     useState<SatelliteSensorMode>('fusion');
   const [localS2Index, setLocalS2Index] = useState<S2OpticalIndex>('mndwi');
   const [localS1Method, setLocalS1Method] = useState<S1SarMethod>('vv-vh');
-  const [localMndwiThreshold, setLocalMndwiThreshold] = useState<number>(0.0);
+  const [localMndwiThreshold, setLocalMndwiThreshold] = useState<number>(-0.20);
   const [localSarDbThreshold, setLocalSarDbThreshold] = useState<number>(-16.0);
   const [localSdwiThreshold, setLocalSdwiThreshold] = useState<number>(0.0);
   const [localOtsuBiasDb, setLocalOtsuBiasDb] = useState<number>(0.0);
@@ -2878,7 +2878,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                         <input
                           id="map-mndwi-slider"
                           type="range"
-                          min={activeS2Index === 'aweish' ? '-0.40' : '-0.20'}
+                          min="-0.40"
                           max={activeS2Index === 'aweish' ? '0.40' : '0.30'}
                           step="0.02"
                           value={activeMndwiThreshold}
@@ -2887,6 +2887,36 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                           }
                           className="w-full accent-sky-600 cursor-pointer"
                         />
+                        {activeS2Index === 'mndwi' && (
+                          <div className="flex items-center justify-between gap-1 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                            <span>-0.40</span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setActiveMndwiThreshold(-0.20)}
+                                className={`hover:underline cursor-pointer ${
+                                  Math.abs(activeMndwiThreshold - -0.20) < 0.005
+                                    ? 'font-bold text-sky-700 dark:text-sky-400'
+                                    : ''
+                                }`}
+                              >
+                                Campo -0.20
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setActiveMndwiThreshold(0.0)}
+                                className={`hover:underline cursor-pointer ${
+                                  Math.abs(activeMndwiThreshold) < 0.005
+                                    ? 'font-bold text-sky-700 dark:text-sky-400'
+                                    : ''
+                                }`}
+                              >
+                                Abierta 0.00
+                              </button>
+                            </div>
+                            <span>+0.30</span>
+                          </div>
+                        )}
                       </div>
                     )}
 

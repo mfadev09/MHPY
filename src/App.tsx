@@ -1615,7 +1615,7 @@ export default function App() {
                       <input
                         id="gee-mndwi-slider"
                         type="range"
-                        min="-0.20"
+                        min="-0.40"
                         max="0.30"
                         step="0.02"
                         value={config.mndwiThreshold}
@@ -1627,17 +1627,28 @@ export default function App() {
                         }
                         className="w-full accent-sky-700 cursor-pointer"
                       />
-                      <div className="flex justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        <span>-0.20 (más agua turbia)</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setConfig((prev) => ({...prev, mndwiThreshold: 0.0}))
-                          }
-                          className="text-sky-700 dark:text-sky-400 hover:underline cursor-pointer"
-                        >
-                          Default 0.00
-                        </button>
+                      <div className="flex justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        <span>-0.40 (muy sensible)</span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfig((prev) => ({...prev, mndwiThreshold: -0.20}))
+                            }
+                            className="text-sky-700 dark:text-sky-400 hover:underline cursor-pointer font-semibold"
+                          >
+                            Campo -0.20
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfig((prev) => ({...prev, mndwiThreshold: 0.0}))
+                            }
+                            className="hover:underline cursor-pointer"
+                          >
+                            Abierta 0.00
+                          </button>
+                        </div>
                         <span>+0.30 (estricto)</span>
                       </div>
                     </div>

@@ -236,7 +236,7 @@ export function buildHybridSlidesContent(
         '1. Diferencia temporal: compara la escena actual contra línea base pre-crecida (~30 días atrás).\n2. Máscara JRC GSW (1984–2021): resta agua histórica permanente (ocurrencia >= 80 %).\n3. Coherencia 3×3: exige >= 3 vecinos con agua (>= 4 en radar) para limpiar píxeles sueltos.\n4. Filtro SRTM: descarta pendientes > 8° y cotas fuera de crecida.',
       rightTitle: 'Calibración y Lectura de Umbrales',
       rightBody:
-        `• Umbrales por defecto conservadores (MNDWI 0,00 · SAR -16,0 dB) enfocados en agua abierta.\n• El operador puede ajustar sensibilidad en vivo para capturar bañados someros o agua turbia con vegetación.\n• Cobertura comparable y alertas automáticas si las nubes superan el límite seguro.${
+        `• Umbrales por defecto calibrados en campo (MNDWI -0,20 · SAR -16,0 dB) para captar agua somera y turbia.\n• El operador puede ajustar sensibilidad en vivo (p. ej. 0,00 para agua abierta estricta).\n• Cobertura comparable y alertas automáticas si las nubes superan el límite seguro.${
           satelliteTelemetry?.currentDate
             ? `\n• Última escena S2: ${satelliteTelemetry.currentDate} (${satelliteTelemetry.currentCloudPct ?? 'S/D'} % nubes).`
             : ''
