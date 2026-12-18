@@ -267,6 +267,11 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
   const crossingLayerRef = useRef<L.LayerGroup | null>(null);
   const districtBoundsRef = useRef<L.LatLngBounds | null>(null);
   const lastDistrictIdRef = useRef<string>('');
+  const loadedDataDistrictIdRef = useRef<string>('');
+  const wwGenRef = useRef<number>(0);
+  const wwAbortRef = useRef<AbortController | null>(null);
+  const rainGenRef = useRef<number>(0);
+  const rainAbortRef = useRef<AbortController | null>(null);
 
   const fallbackBoundary = useMemo(
     () => getDistrictBoundaryPolygon(district),
@@ -288,6 +293,11 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
   );
 
   const loadDistrictAndWaterways = useCallback(async () => {
+    wwAbortRef.current?.abort();
+    const controller = new AbortController();
+    wwAbortRef.current = controller;
+    const gen = ++wwGenRef.current;
+
     setWwLoading(true);
     setWwError(null);
     let feature: Feature<Polygon | MultiPolygon> | null = null;
@@ -297,16 +307,21 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
           `/api/geo/district?name=${encodeURIComponent(district.name)}&alt=${encodeURIComponent(
             district.gaulAdm2
           )}&lat=${district.lat}&lon=${district.lon}`
-        )
+        ),
+        {signal: controller.signal}
       );
+      if (gen !== wwGenRef.current || controller.signal.aborted) return;
       if (geoResp.ok) {
         const geoJson = (await geoResp.json()) as RealDistrictGeoResponse;
+        if (gen !== wwGenRef.current || controller.signal.aborted) return;
         feature = geoJson.feature;
         setDistrictFeature(feature);
       } else {
         setDistrictFeature(null);
       }
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || gen !== wwGenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setDistrictFeature(null);
     }
 
@@ -352,7 +367,11 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
       district.lon + 0.14,
       12
     )
-      .then(() => setTerrariumVersion((v) => v + 1))
+      .then(() => {
+        if (gen === wwGenRef.current && !controller.signal.aborted) {
+          setTerrariumVersion((v) => v + 1);
+        }
+      })
       .catch(() => {});
 
     try {
@@ -363,15 +382,19 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
           )}&north=${qNorth.toFixed(4)}&east=${qEast.toFixed(4)}&centerLat=${district.lat.toFixed(
             5
           )}&centerLon=${district.lon.toFixed(5)}`
-        )
+        ),
+        {signal: controller.signal}
       );
       const wwJson = (await wwResp.json()) as WaterwaysResponse & {error?: string};
+      if (gen !== wwGenRef.current || controller.signal.aborted) return;
       if (!wwResp.ok || wwJson.error) {
         throw new Error(wwJson.error ?? `HTTP ${wwResp.status}`);
       }
       setWaterwaysData(wwJson);
       setSelectedCrossingId(wwJson.crossings[0]?.id ?? null);
     } catch (err) {
+      if (controller.signal.aborted || gen !== wwGenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setWwError(
         err instanceof Error
           ? err.message
@@ -379,11 +402,18 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
       );
       setWaterwaysData(null);
     } finally {
-      setWwLoading(false);
+      if (gen === wwGenRef.current) {
+        setWwLoading(false);
+      }
     }
   }, [district, fallbackBoundary]);
 
   const loadDmhRainfall = useCallback(async () => {
+    rainAbortRef.current?.abort();
+    const controller = new AbortController();
+    rainAbortRef.current = controller;
+    const gen = ++rainGenRef.current;
+
     setRainLoading(true);
     setRainError(null);
     try {
@@ -394,28 +424,160 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
           )}&lon=${encodeURIComponent(district.lon)}&department=${encodeURIComponent(
             district.department
           )}`
-        )
+        ),
+        {cache: 'no-store', signal: controller.signal}
       );
       const json = (await resp.json()) as DmhRainfallResponse & {error?: string};
+      if (gen !== rainGenRef.current || controller.signal.aborted) return;
       if (!resp.ok || json.error) {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
-      setRainData(json);
+
+      let nextData: DmhRainfallResponse = json;
+      // Fallback directly to Open-Meteo (CORS *) if server returned empty hourly forecast
+      if (
+        nextData.rainSummary?.forecastAvailable === false ||
+        !Array.isArray(nextData.hourlyForecast) ||
+        nextData.hourlyForecast.length === 0
+      ) {
+        try {
+          const omUrl = `https://api.open-meteo.com/v1/forecast?latitude=${district.lat.toFixed(
+            4
+          )}&longitude=${district.lon.toFixed(
+            4
+          )}&hourly=precipitation,precipitation_probability,rain&forecast_days=3&timezone=America%2FAsuncion`;
+          const omResp = await fetch(omUrl, {
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (gen !== rainGenRef.current || controller.signal.aborted) return;
+          if (omResp.ok) {
+            const omJson = (await omResp.json()) as {
+              hourly?: {
+                time?: string[];
+                precipitation?: Array<number | null>;
+                rain?: Array<number | null>;
+                precipitation_probability?: Array<number | null>;
+              };
+            };
+            const times = omJson.hourly?.time ?? [];
+            const precips = omJson.hourly?.precipitation ?? [];
+            const rains = omJson.hourly?.rain ?? [];
+            const probs = omJson.hourly?.precipitation_probability ?? [];
+            const allHourly = times.map((t, idx) => ({
+              timeIso: t,
+              precipMmH: Number((precips[idx] ?? 0).toFixed(2)),
+              rainMmH: Number((rains[idx] ?? precips[idx] ?? 0).toFixed(2)),
+              probPct: Math.round(probs[idx] ?? 0),
+            }));
+            if (allHourly.length > 0) {
+              const nowAsuncionHourIso = new Date(Date.now() - 3 * 3600 * 1000)
+                .toISOString()
+                .slice(0, 13);
+              let startIdx = allHourly.findIndex(
+                (h) => h.timeIso.slice(0, 13) >= nowAsuncionHourIso
+              );
+              if (startIdx < 0) startIdx = 0;
+              const upcoming48h: DmhHourlyPoint[] = allHourly
+                .slice(startIdx, startIdx + 48)
+                .map((h, i) => ({...h, hoursFromNow: i}));
+              const upcoming72h = allHourly
+                .slice(startIdx, startIdx + 72)
+                .map((h, i) => ({...h, hoursFromNow: i}));
+              const currentForecastRate = upcoming72h[0]?.precipMmH ?? 0;
+              const isRainingNow =
+                currentForecastRate >= 0.2 ||
+                (nextData.rainSummary?.nearestEmaRainMm ?? 0) >= 0.2 ||
+                (nextData.rainSummary?.deptLiveRainMaxMm ?? 0) >= 0.5;
+              const firstRainPt = upcoming72h.find(
+                (h) => h.precipMmH >= 0.3 || (h.probPct >= 55 && h.precipMmH >= 0.1)
+              );
+              let peakPt = upcoming72h[0] ?? null;
+              for (const pt of upcoming72h) {
+                if (!peakPt || pt.precipMmH > peakPt.precipMmH) peakPt = pt;
+              }
+              nextData = {
+                ...nextData,
+                hourlyForecast: upcoming48h,
+                rainSummary: {
+                  ...nextData.rainSummary,
+                  forecastAvailable: upcoming48h.length > 0,
+                  isRainingNow,
+                  hoursUntilRainStart: isRainingNow
+                    ? 0
+                    : firstRainPt
+                      ? firstRainPt.hoursFromNow
+                      : null,
+                  nextRainWindowIso: firstRainPt?.timeIso ?? null,
+                  hoursUntilPeak: peakPt ? peakPt.hoursFromNow : null,
+                  peakHourIso: peakPt?.timeIso ?? null,
+                  peakRateMmH: peakPt?.precipMmH ?? 0,
+                  accum24hMm: Number(
+                    upcoming72h
+                      .slice(0, 24)
+                      .reduce((a, h) => a + h.precipMmH, 0)
+                      .toFixed(1)
+                  ),
+                  accum48hMm: Number(
+                    upcoming48h.reduce((a, h) => a + h.precipMmH, 0).toFixed(1)
+                  ),
+                  accum72hMm: Number(
+                    upcoming72h.reduce((a, h) => a + h.precipMmH, 0).toFixed(1)
+                  ),
+                  maxProb48h: upcoming48h.reduce(
+                    (m, h) => Math.max(m, h.probPct),
+                    0
+                  ),
+                },
+              };
+            }
+          }
+        } catch (err) {
+          if (controller.signal.aborted || gen !== rainGenRef.current) return;
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          // Keep server payload; UI will show Pronóstico s/d when hourlyForecast is empty
+        }
+      }
+
+      if (gen !== rainGenRef.current || controller.signal.aborted) return;
+      setRainData(nextData);
     } catch (err) {
+      if (controller.signal.aborted || gen !== rainGenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setRainError(
         err instanceof Error
           ? err.message
           : 'No se pudo consultar lluvias DMH Paraguay'
       );
     } finally {
-      setRainLoading(false);
+      if (gen === rainGenRef.current) {
+        setRainLoading(false);
+      }
     }
   }, [district.lat, district.lon, district.department]);
 
   useEffect(() => {
+    if (loadedDataDistrictIdRef.current !== district.id) {
+      loadedDataDistrictIdRef.current = district.id;
+      setWaterwaysData(null);
+      setDistrictFeature(null);
+      setSelectedCrossingId(null);
+      setCrossingPopupOpen(false);
+      setWwError(null);
+      setRainData(null);
+      setRainError(null);
+      setWwLoading(true);
+      setRainLoading(true);
+    }
     loadDistrictAndWaterways();
     loadDmhRainfall();
-  }, [loadDistrictAndWaterways, loadDmhRainfall]);
+    return () => {
+      wwGenRef.current += 1;
+      rainGenRef.current += 1;
+      wwAbortRef.current?.abort();
+      rainAbortRef.current?.abort();
+    };
+  }, [district.id, loadDistrictAndWaterways, loadDmhRainfall]);
 
   // Filter waterways & crossings strictly to those inside or touching the selected district
   const districtWaterways = useMemo(() => {
@@ -1096,9 +1258,11 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
                   : 'S/D'}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-              {rainData?.nearestEmas[0]
-                ? `EMA ${rainData.nearestEmas[0].name} (${rainData.nearestEmas[0].distanceKm} km)`
-                : 'Consultando estaciones...'}
+              {rainLoading
+                ? 'Consultando estaciones...'
+                : rainData?.nearestEmas[0]
+                  ? `EMA ${rainData.nearestEmas[0].name} (${rainData.nearestEmas[0].distanceKm} km)`
+                  : 'Sin estaciones cercanas'}
             </div>
           </div>
 
@@ -1107,28 +1271,42 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
               <Clock className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" aria-hidden="true" />
               Tiempo hasta Lluvia / Pico
             </div>
-            <div className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100 mt-1">
-              {rainLoading
-                ? '...'
-                : summary && summary.forecastAvailable === false
-                  ? 'Pronóstico s/d'
-                  : summary?.isRainingNow
-                    ? 'En curso (0 h)'
-                    : summary?.hoursUntilRainStart != null
-                      ? `En ${summary.hoursUntilRainStart} h`
-                      : 'Sin lluvia 48h'}
-            </div>
-            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-              {summary && summary.forecastAvailable === false
-                ? 'Open-Meteo no respondió; reintenta con Actualizar'
-                : summary
-                  ? `Acum. 24h: ${summary.accum24hMm} mm · Prob máx ${summary.maxProb48h}%${
-                      summary.hoursUntilPeak != null && summary.peakRateMmH >= 0.5
-                        ? ` · Pico +${summary.hoursUntilPeak}h (${summary.peakRateMmH} mm/h)`
-                        : ''
-                    }`
-                  : 'Horizonte 48–72 h'}
-            </div>
+            {(() => {
+              const forecastMissing = Boolean(
+                !rainLoading &&
+                  summary &&
+                  (summary.forecastAvailable === false ||
+                    (rainData?.hourlyForecast?.length ?? 0) === 0)
+              );
+              return (
+                <>
+                  <div className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100 mt-1">
+                    {rainLoading
+                      ? '...'
+                      : forecastMissing
+                        ? 'Pronóstico s/d'
+                        : summary?.isRainingNow
+                          ? 'En curso (0 h)'
+                          : summary?.hoursUntilRainStart != null
+                            ? `En ${summary.hoursUntilRainStart} h`
+                            : 'Sin lluvia 48h'}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                    {rainLoading
+                      ? 'Consultando horizonte 48–72 h...'
+                      : forecastMissing
+                        ? 'Open-Meteo no respondió; reintenta con Actualizar'
+                        : summary
+                          ? `Acum. 24h: ${summary.accum24hMm} mm · Prob máx ${summary.maxProb48h}%${
+                              summary.hoursUntilPeak != null && summary.peakRateMmH >= 0.5
+                                ? ` · Pico +${summary.hoursUntilPeak}h (${summary.peakRateMmH} mm/h)`
+                                : ''
+                            }`
+                          : 'Horizonte 48–72 h'}
+                  </div>
+                </>
+              );
+            })()}
           </div>
 
           <div className="border border-slate-200 dark:border-slate-800 rounded-md p-3 bg-slate-50/70 dark:bg-slate-800/50">
@@ -1137,10 +1315,14 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
               Semillas de Cruces
             </div>
             <div className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100 mt-1">
-              {wwLoading ? '...' : filteredCounts.totalCruces}
+              {wwLoading ? '...' : wwError ? 'S/D' : filteredCounts.totalCruces}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              {filteredCounts.puentes} puentes viales · {filteredCounts.confluencias} confluencias
+              {wwLoading
+                ? 'Buscando cruces...'
+                : wwError
+                  ? 'Overpass no respondió; reintenta con Actualizar'
+                  : `${filteredCounts.puentes} puentes viales · ${filteredCounts.confluencias} confluencias`}
             </div>
           </div>
 
@@ -1150,11 +1332,14 @@ export const RainfallCrossingsPanel: React.FC<RainfallCrossingsPanelProps> = ({
               Cauces en {district.name}
             </div>
             <div className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100 mt-1">
-              {wwLoading ? '...' : filteredCounts.totalCauces}
+              {wwLoading ? '...' : wwError ? 'S/D' : filteredCounts.totalCauces}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              {filteredCounts.rios} ríos · {filteredCounts.arroyos} arroyos ·{' '}
-              {filteredCounts.riachuelos} riachuelos
+              {wwLoading
+                ? 'Buscando cauces...'
+                : wwError
+                  ? 'Overpass no respondió; reintenta con Actualizar'
+                  : `${filteredCounts.rios} ríos · ${filteredCounts.arroyos} arroyos · ${filteredCounts.riachuelos} riachuelos`}
             </div>
           </div>
         </div>

@@ -260,6 +260,7 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    setIneStats(null);
     setIneLoading(true);
     fetchIneDistrictStats(selectedDistrict)
       .then((data) => {

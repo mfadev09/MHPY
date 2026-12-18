@@ -1,5 +1,6 @@
 import type {ParaguayDistrict} from './paraguayDistricts';
 import type {S1SarMethod, S2OpticalIndex, SatelliteSensorMode} from '../utils/sentinelWaterLayer';
+import {OSM_COASTAL_DEFENSE_SEGMENTS} from './coastalDefensesOsm';
 
 export type HydroBiomeRegion =
   | 'river-plains'
@@ -311,15 +312,19 @@ export interface CoastalDefenseAxis {
   approxCrestAboveDatumM: number;
   /** Width buffer in meters on either side of axis when rasterized into BFS */
   barrierWidthM: number;
-  approximate: true;
+  /** True when horizontal geometry itself is approximate (false = real OSM trace) */
+  approximate: boolean;
+  geometrySource: 'osm' | 'referencial';
   statusLabel: string;
   sourceNote: string;
-  coordinates: Array<[number, number]>; // [lat, lon]
+  /** Multi-part polyline segments ([lat, lon]) so disconnected axes never bridge rivers/bays */
+  segments: Array<Array<[number, number]>>;
 }
 
 /**
- * Reference axes of major coastal defenses & elevated embankments in Paraguay.
- * Explicitly approximate (not official engineering LIDAR crest profiles).
+ * Major coastal defenses, embankments & costaneras in Paraguay.
+ * Horizontal geometry is real OpenStreetMap (ODbL) simplified via RDP (18–35 m).
+ * Crest elevations remain referential (not official MOPC/EBY LIDAR profiles).
  */
 export const COASTAL_DEFENSES: CoastalDefenseAxis[] = [
   {
@@ -328,19 +333,11 @@ export const COASTAL_DEFENSES: CoastalDefenseAxis[] = [
     districtIds: ['asuncion'],
     approxCrestAboveDatumM: 9.8, // ~63.9 m s.n.m. ref.
     barrierWidthM: 65,
-    approximate: true,
-    statusLabel: 'Eje referencial aprox.',
-    sourceNote: 'Traza aproximada Costanera Norte / Av. Artigas. No sustituye perfil LIDAR oficial.',
-    coordinates: [
-      [-25.2792, -57.6416],
-      [-25.2768, -57.6345],
-      [-25.2742, -57.6262],
-      [-25.2712, -57.6148],
-      [-25.2652, -57.6032],
-      [-25.2586, -57.5948],
-      [-25.2512, -57.5892],
-      [-25.2435, -57.5842],
-    ],
+    approximate: false,
+    geometrySource: 'osm',
+    statusLabel: 'Traza real OSM · cresta ref.',
+    sourceNote: 'Polilínea real OpenStreetMap (Costanera José A. Flores / D. Serafina Dávalos). Cresta referencial; requiere perfil LIDAR MOPC.',
+    segments: OSM_COASTAL_DEFENSE_SEGMENTS['costanera-norte-asu'] ?? [],
   },
   {
     id: 'costanera-sur-asu',
@@ -348,100 +345,83 @@ export const COASTAL_DEFENSES: CoastalDefenseAxis[] = [
     districtIds: ['asuncion', 'lambare'],
     approxCrestAboveDatumM: 10.0, // ~64.1 m s.n.m. ref.
     barrierWidthM: 65,
-    approximate: true,
-    statusLabel: 'Eje referencial aprox.',
-    sourceNote: 'Traza aproximada Costanera Sur (Av. Colón – Cerro Lambaré). No sustituye perfil LIDAR oficial.',
-    coordinates: [
-      [-25.2865, -57.6512],
-      [-25.2948, -57.6538],
-      [-25.3055, -57.6518],
-      [-25.3168, -57.6495],
-      [-25.3275, -57.6442],
-      [-25.3372, -57.6378],
-      [-25.3442, -57.6285],
-    ],
+    approximate: false,
+    geometrySource: 'osm',
+    statusLabel: 'Traza real OSM · cresta ref.',
+    sourceNote: 'Polilínea real OpenStreetMap (Costanera Gral. Patricio Escobar / Hermann Guggiari / Av. Costanera Sur). Cresta referencial.',
+    segments: OSM_COASTAL_DEFENSE_SEGMENTS['costanera-sur-asu'] ?? [],
   },
   {
     id: 'nuevo-tacumbu-ref',
-    name: 'Talud Nuevo Tacumbú (ref.)',
+    name: 'Talud / Terraplén Tacumbú',
     districtIds: ['asuncion'],
     approxCrestAboveDatumM: 9.2,
     barrierWidthM: 55,
-    approximate: true,
-    statusLabel: 'Eje referencial aprox.',
-    sourceNote: 'Borde de refulado referencial en Bañado Tacumbú. Cota exacta requiere plano MOPC.',
-    coordinates: [
-      [-25.2925, -57.6485],
-      [-25.2985, -57.6458],
-      [-25.3045, -57.6435],
-    ],
+    approximate: false,
+    geometrySource: 'osm',
+    statusLabel: 'Terraplén OSM · cresta ref.',
+    sourceNote: 'Terraplén real registrado en OpenStreetMap (man_made=embankment) en sector Bañado Tacumbú. Cota exacta requiere plano MOPC.',
+    segments: OSM_COASTAL_DEFENSE_SEGMENTS['nuevo-tacumbu-ref'] ?? [],
   },
   {
     id: 'defensa-alberdi',
-    name: 'Defensa Costera Alberdi (ref.)',
+    name: 'Defensa Costera Alberdi',
     districtIds: ['pilar'],
     approxCrestAboveDatumM: 9.5,
     barrierWidthM: 65,
-    approximate: true,
-    statusLabel: 'Eje referencial aprox.',
-    sourceNote: 'Muro de contención de Alberdi (cota aproximada referencial).',
-    coordinates: [
-      [-26.1782, -58.1462],
-      [-26.1855, -58.1445],
-      [-26.1928, -58.1422],
-      [-26.1995, -58.1438],
-    ],
+    approximate: false,
+    geometrySource: 'osm',
+    statusLabel: 'Traza real OSM · cresta ref.',
+    sourceNote: 'Polilínea real OpenStreetMap (“Defensa contra inundaciones” + Av. Costanera Alberdi). Cresta aproximada referencial.',
+    segments: OSM_COASTAL_DEFENSE_SEGMENTS['defensa-alberdi'] ?? [],
   },
   {
     id: 'defensa-pilar',
-    name: 'Defensa Costera Pilar (ref.)',
+    name: 'Muro y Circunvalación Pilar',
     districtIds: ['pilar'],
     approxCrestAboveDatumM: 9.6,
     barrierWidthM: 70,
-    approximate: true,
-    statusLabel: 'Eje referencial aprox.',
-    sourceNote: 'Traza referencial del anillo de defensa de Pilar (Río Paraguay y Arroyo Ñeembucú).',
-    coordinates: [
-      [-26.8548, -58.2995],
-      [-26.8615, -58.3082],
-      [-26.8698, -58.3112],
-      [-26.8782, -58.3048],
-      [-26.8812, -58.2925],
-      [-26.8755, -58.2812],
-      [-26.8645, -58.2785],
-    ],
+    approximate: false,
+    geometrySource: 'osm',
+    statusLabel: 'Traza real OSM · cresta ref.',
+    sourceNote: 'Muro de contención (retaining_wall) y Av. Circunvalación de Pilar en OpenStreetMap. Cresta referencial.',
+    segments: OSM_COASTAL_DEFENSE_SEGMENTS['defensa-pilar'] ?? [],
   },
   {
     id: 'costanera-encarnacion',
-    name: 'Costanera Encarnación (ref.)',
+    name: 'Costanera Encarnación',
     districtIds: ['encarnacion'],
     approxCrestAboveDatumM: 4.5,
     barrierWidthM: 60,
-    approximate: true,
-    statusLabel: 'Eje referencial aprox.',
-    sourceNote: 'Tratamiento costero EBY en cota regulada (~83 m s.n.m.). Eje aproximado.',
-    coordinates: [
-      [-27.3268, -55.8765],
-      [-27.3342, -55.8702],
-      [-27.3408, -55.8628],
-      [-27.3485, -55.8542],
-      [-27.3545, -55.8442],
-    ],
+    approximate: false,
+    geometrySource: 'osm',
+    statusLabel: 'Traza real OSM · cresta ref.',
+    sourceNote: 'Avenidas Costanera República del Paraguay, Padre Bolik, Mbòi Ka\'e, Pacu Cuá y San Pedro (OpenStreetMap). Cresta referencial.',
+    segments: OSM_COASTAL_DEFENSE_SEGMENTS['costanera-encarnacion'] ?? [],
   },
   {
     id: 'carmen-del-parana',
-    name: 'Costanera Carmen del Paraná (ref.)',
+    name: 'Circunvalación Carmen del Paraná',
     districtIds: ['encarnacion'],
     approxCrestAboveDatumM: 4.2,
     barrierWidthM: 55,
-    approximate: true,
-    statusLabel: 'Eje referencial aprox.',
-    sourceNote: 'Defensa costera Carmen del Paraná (EBY). Eje referencial.',
-    coordinates: [
-      [-27.2248, -56.1612],
-      [-27.2315, -56.1538],
-      [-27.2378, -56.1462],
-    ],
+    approximate: false,
+    geometrySource: 'osm',
+    statusLabel: 'Traza real OSM · cresta ref.',
+    sourceNote: 'Av. de Circunvalación costera (OpenStreetMap, Carmen del Paraná). Cresta referencial.',
+    segments: OSM_COASTAL_DEFENSE_SEGMENTS['carmen-del-parana'] ?? [],
+  },
+  {
+    id: 'costanera-ayolas',
+    name: 'Costanera Arary (Ayolas)',
+    districtIds: ['ayolas'],
+    approxCrestAboveDatumM: 4.8,
+    barrierWidthM: 55,
+    approximate: false,
+    geometrySource: 'osm',
+    statusLabel: 'Traza real OSM · cresta ref.',
+    sourceNote: 'Av. Costanera Arary (OpenStreetMap, Ayolas). Cresta referencial sobre cota base local.',
+    segments: OSM_COASTAL_DEFENSE_SEGMENTS['costanera-ayolas'] ?? [],
   },
 ];
 
@@ -468,47 +448,48 @@ export function rasterizeCoastalDefensesToGrid(
   const cellMetersLon = Math.max(10, dLon * 111320 * Math.cos((midLat * Math.PI) / 180));
 
   for (const def of defenses) {
-    const coords = def.coordinates;
     const crestM = districtDatumM + def.approxCrestAboveDatumM;
     const radiusX = Math.max(1, Math.round(def.barrierWidthM / cellMetersLon));
     const radiusY = Math.max(1, Math.round(def.barrierWidthM / cellMetersLat));
 
-    for (let i = 0; i < coords.length - 1; i++) {
-      const [lat1, lon1] = coords[i];
-      const [lat2, lon2] = coords[i + 1];
+    for (const coords of def.segments) {
+      for (let i = 0; i < coords.length - 1; i++) {
+        const [lat1, lon1] = coords[i];
+        const [lat2, lon2] = coords[i + 1];
 
-      // Quick bbox rejection
-      if (
-        Math.max(lon1, lon2) < west - 0.01 ||
-        Math.min(lon1, lon2) > east + 0.01 ||
-        Math.max(lat1, lat2) < south - 0.01 ||
-        Math.min(lat1, lat2) > north + 0.01
-      ) {
-        continue;
-      }
+        // Quick bbox rejection
+        if (
+          Math.max(lon1, lon2) < west - 0.01 ||
+          Math.min(lon1, lon2) > east + 0.01 ||
+          Math.max(lat1, lat2) < south - 0.01 ||
+          Math.min(lat1, lat2) > north + 0.01
+        ) {
+          continue;
+        }
 
-      const steps = Math.max(
-        2,
-        Math.ceil(
-          Math.max(Math.abs(lon2 - lon1) / dLon, Math.abs(lat2 - lat1) / dLat) * 1.5
-        )
-      );
-      for (let s = 0; s <= steps; s++) {
-        const t = s / steps;
-        const lat = lat1 + (lat2 - lat1) * t;
-        const lon = lon1 + (lon2 - lon1) * t;
-        const gx0 = Math.floor((lon - west) / dLon);
-        const gy0 = Math.floor((lat - south) / dLat);
-        for (let dy = -radiusY; dy <= radiusY; dy++) {
-          const gy = gy0 + dy;
-          if (gy < 0 || gy >= rows) continue;
-          const rowOff = gy * cols;
-          for (let dx = -radiusX; dx <= radiusX; dx++) {
-            const gx = gx0 + dx;
-            if (gx < 0 || gx >= cols) continue;
-            const idx = rowOff + gx;
-            if (Number.isNaN(barrierArr[idx]) || crestM > barrierArr[idx]) {
-              barrierArr[idx] = crestM;
+        const steps = Math.max(
+          2,
+          Math.ceil(
+            Math.max(Math.abs(lon2 - lon1) / dLon, Math.abs(lat2 - lat1) / dLat) * 1.5
+          )
+        );
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps;
+          const lat = lat1 + (lat2 - lat1) * t;
+          const lon = lon1 + (lon2 - lon1) * t;
+          const gx0 = Math.floor((lon - west) / dLon);
+          const gy0 = Math.floor((lat - south) / dLat);
+          for (let dy = -radiusY; dy <= radiusY; dy++) {
+            const gy = gy0 + dy;
+            if (gy < 0 || gy >= rows) continue;
+            const rowOff = gy * cols;
+            for (let dx = -radiusX; dx <= radiusX; dx++) {
+              const gx = gx0 + dx;
+              if (gx < 0 || gx >= cols) continue;
+              const idx = rowOff + gx;
+              if (Number.isNaN(barrierArr[idx]) || crestM > barrierArr[idx]) {
+                barrierArr[idx] = crestM;
+              }
             }
           }
         }

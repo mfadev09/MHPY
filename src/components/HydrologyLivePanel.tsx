@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -144,49 +144,70 @@ export const HydrologyLivePanel: React.FC<HydrologyLivePanelProps> = ({
   const [geoglowsError, setGeoglowsError] = useState<string | null>(null);
   const [selectedGeoglowsIdx, setSelectedGeoglowsIdx] = useState<number | null>(null);
 
+  const dmhGenRef = useRef<number>(0);
+  const glofasGenRef = useRef<number>(0);
+  const glofasAbortRef = useRef<AbortController | null>(null);
+  const loadedCoordsKeyRef = useRef<string>('');
+
   const loadDmh = useCallback(async () => {
+    const gen = ++dmhGenRef.current;
     setDmhLoading(true);
     setDmhError(null);
     try {
       const resp = await fetch(apiUrl('/api/hydrology/dmh'));
       const json = (await resp.json()) as DmhResponse & {error?: string};
+      if (gen !== dmhGenRef.current) return;
       if (!resp.ok || json.error) {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
       setDmhData(json);
     } catch (err) {
+      if (gen !== dmhGenRef.current) return;
       setDmhError(
         err instanceof Error
           ? err.message
           : 'No se pudo conectar con estaciones DMH'
       );
     } finally {
-      setDmhLoading(false);
+      if (gen === dmhGenRef.current) {
+        setDmhLoading(false);
+      }
     }
   }, []);
 
   const loadGlofas = useCallback(async (lat: number, lon: number) => {
+    glofasAbortRef.current?.abort();
+    const controller = new AbortController();
+    glofasAbortRef.current = controller;
+    const gen = ++glofasGenRef.current;
+
     setGlofasLoading(true);
     setGlofasError(null);
     try {
       const resp = await fetch(
         apiUrl(
           `/api/hydrology/glofas?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`
-        )
+        ),
+        {signal: controller.signal}
       );
       const json = (await resp.json()) as GlofasResponse & {error?: string};
+      if (gen !== glofasGenRef.current || controller.signal.aborted) return;
       if (!resp.ok || json.error) {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
       setGlofasData(json);
     } catch (err) {
+      if (controller.signal.aborted || gen !== glofasGenRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setGlofasError(
         err instanceof Error
           ? err.message
           : 'No se pudo consultar caudal GloFAS'
       );
     } finally {
-      setGlofasLoading(false);
+      if (gen === glofasGenRef.current) {
+        setGlofasLoading(false);
+      }
     }
   }, []);
 
@@ -275,10 +296,26 @@ export const HydrologyLivePanel: React.FC<HydrologyLivePanelProps> = ({
   }, [loadDmh]);
 
   useEffect(() => {
+    const key = `${district.lat.toFixed(4)},${district.lon.toFixed(4)}`;
+    if (loadedCoordsKeyRef.current !== key) {
+      loadedCoordsKeyRef.current = key;
+      setGlofasData(null);
+      setGlofasError(null);
+      setSelectedGlofasIdx(null);
+      setGeoglowsData(null);
+      setGeoglowsError(null);
+      setSelectedGeoglowsIdx(null);
+      setGlofasLoading(true);
+      setGeoglowsLoading(true);
+    }
     loadGlofas(district.lat, district.lon);
     const controller = new AbortController();
     void loadGeoglows(district.lat, district.lon, controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      glofasGenRef.current += 1;
+      glofasAbortRef.current?.abort();
+    };
   }, [district.lat, district.lon, loadGlofas, loadGeoglows]);
 
   useEffect(() => {

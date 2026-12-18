@@ -828,11 +828,14 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   // Fetch real official Paraguay ADM2 boundary from backend (INE / DGEEC geoBoundaries)
   useEffect(() => {
     let active = true;
+    const ctrl = new AbortController();
+    setRealDistrictFeature(null);
     setBoundarySourceLabel('Sincronizando límite oficial INE/DGEEC...');
     fetch(
       apiUrl(
         `/api/geo/district?name=${encodeURIComponent(district.name)}&alt=${encodeURIComponent(district.gaulAdm2)}&lat=${district.lat}&lon=${district.lon}`
-      )
+      ),
+      {signal: ctrl.signal}
     )
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP error'))))
       .then((data: RealDistrictGeoResponse) => {
@@ -848,6 +851,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
 
     return () => {
       active = false;
+      ctrl.abort();
     };
   }, [district.id, district.name, district.gaulAdm2, district.lat, district.lon]);
 
@@ -871,6 +875,8 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     setClickPopupOpen(false);
     setProfilePopupAnchor(null);
     setClickedRealSrtm(null);
+    buildingsAbortRef.current?.abort();
+    buildingsAbortRef.current = null;
     buildingsMapRef.current.clear();
     queriedBuildingBoxesRef.current.clear();
     buildingsBoxCacheRef.current.clear();
@@ -1562,21 +1568,22 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     if (!showCoastalDefenses || activeDistrictDefenses.length === 0) return;
 
     for (const def of activeDistrictDefenses) {
+      if (def.segments.length === 0) continue;
       const crestMsnm = district.riverBaselineM + def.approxCrestAboveDatumM;
-      const line = L.polyline(def.coordinates, {
+      const line = L.polyline(def.segments, {
         color: '#f59e0b',
         weight: 4,
         opacity: 0.92,
-        dashArray: '8 5',
+        dashArray: def.approximate ? '8 5' : undefined,
       });
       line.bindPopup(`
-        <div class="map-popup-root" style="min-width: 210px;">
+        <div class="map-popup-root" style="min-width: 220px;">
           <div class="map-popup-title">${def.name.replace(/</g, '&lt;')}</div>
-          <div style="display:inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 4px; background: #d97706; color: #fff; font-size: 11px; font-weight: 600;">
+          <div style="display:inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 4px; background: ${def.approximate ? '#d97706' : '#b45309'}; color: #fff; font-size: 11px; font-weight: 600;">
             ${def.statusLabel}
           </div>
           <div class="map-popup-meta" style="margin-top: 4px;">
-            Cresta aprox.: ${crestMsnm.toFixed(1)} m s.n.m. (+${def.approxCrestAboveDatumM.toFixed(1)} m s/cota base)
+            Cresta aprox.: ${crestMsnm.toFixed(1)} m s.n.m. (+${def.approxCrestAboveDatumM.toFixed(1)} m s/cota base) · ${def.segments.length} tramo${def.segments.length === 1 ? '' : 's'}
           </div>
           <div class="map-popup-meta" style="margin-top: 3px; color:#b45309;">
             ${def.sourceNote.replace(/</g, '&lt;')}
@@ -1657,19 +1664,22 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
   useEffect(() => {
     if (!showSatelliteWater) return;
     let active = true;
+    const ctrl = new AbortController();
+    setS2Scenes(null);
     setS2ScenesLoading(true);
     fetch(
       apiUrl(
         `/api/geo/s2-scenes?lat=${mapCenterLat.toFixed(3)}&lon=${mapCenterLon.toFixed(3)}&baseline=${satBaselineMode}`
-      )
+      ),
+      {signal: ctrl.signal}
     )
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP error'))))
       .then((data: S2WaterScenesResponse) => {
         if (!active) return;
         setS2Scenes(data);
       })
-      .catch(() => {
-        if (!active) return;
+      .catch((err) => {
+        if (!active || (err instanceof DOMException && err.name === 'AbortError')) return;
         setS2Scenes(null);
       })
       .finally(() => {
@@ -1677,6 +1687,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
       });
     return () => {
       active = false;
+      ctrl.abort();
     };
   }, [showSatelliteWater, mapCenterLat, mapCenterLon, satBaselineMode]);
 
@@ -3097,7 +3108,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                   <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-amber-50/70 dark:hover:bg-amber-950/30 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
                     <span className="inline-flex items-center gap-1.5">
                       <Shield className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
-                      Defensas costeras (aprox. {activeDistrictDefenses.length})
+                      Defensas costeras OSM ({activeDistrictDefenses.length})
                     </span>
                     <input
                       type="checkbox"
@@ -4206,8 +4217,8 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
               )}
               {showCoastalDefenses && activeDistrictDefenses.length > 0 && (
                 <span className="inline-flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-400">
-                  <span className="w-3.5 h-0.5 inline-block border-t-2 border-dashed border-amber-500" />
-                  Defensas (aprox.)
+                  <span className="w-3.5 h-0.5 inline-block bg-amber-500" />
+                  Defensas (OSM · cresta ref.)
                 </span>
               )}
               {showHandOverlay && bfsFloodResult.handArr && (
