@@ -46,7 +46,12 @@ export interface S2WaterScenesResponse {
 }
 
 export type SatelliteSensorMode = 's2-mndwi' | 's1-sar' | 'fusion';
-export type SatelliteWaterViewMode = 'both' | 'new-only' | 'november' | 'current';
+export type SatelliteWaterViewMode =
+  | 'both'
+  | 'new-only'
+  | 'november'
+  | 'current'
+  | 'raw-direct';
 export type S2OpticalIndex = 'mndwi' | 'aweish' | 'ndwi';
 export type S1SarMethod = 'vv-vh' | 'sdwi-log' | 'vv-otsu';
 
@@ -231,9 +236,9 @@ function fetchS2OpticalTilePixels(
         ? 's2-ndwi'
         : 's2-mndwi';
   return fetchTilePixels(
-    `${index}:${itemId}:${z}/${x}/${y}`,
+    `${index}-pb04:${itemId}:${z}/${x}/${y}`,
     apiUrl(
-      `/api/geo/${endpoint}/${z}/${x}/${y}.png?item=${encodeURIComponent(itemId)}`
+      `/api/geo/${endpoint}/${z}/${x}/${y}.png?item=${encodeURIComponent(itemId)}&v=pb04`
     )
   );
 }
@@ -292,13 +297,15 @@ function evalS2Pixel(
       const aweish = (indexPixels[p] / 255) * 2.5 - 1.5;
       const water =
         scl === 2
-          ? aweish >= Math.max(0.08, thresh + 0.1)
+          ? aweish >= Math.max(0.04, thresh + 0.04)
           : aweish >= thresh;
       return {valid: true, water};
     }
     const val = (indexPixels[p] / 255) * 2 - 1;
-    const darkMin = s2Index === 'ndwi' ? 0.15 : 0.18;
-    const darkBump = s2Index === 'ndwi' ? 0.15 : 0.18;
+    // With PB04+ (-1000 DN) reflectance fixed, land drops sharply (~-0.42), so dark/shadowed
+    // urban pixels only need a gentle guard to retain shallow water under shadow.
+    const darkMin = s2Index === 'ndwi' ? 0.05 : 0.06;
+    const darkBump = s2Index === 'ndwi' ? 0.06 : 0.08;
     const water =
       scl === 2 ? val >= Math.max(darkMin, thresh + darkBump) : val >= thresh;
     return {valid: true, water};
@@ -376,10 +383,10 @@ function evalS1Pixel(
   }
 
   if (method === 'vv-otsu') {
-    return vvDb <= effectiveOtsuDb && (!hasVh || vhDb <= effectiveOtsuDb - 3.5);
+    return vvDb <= effectiveOtsuDb && (!hasVh || vhDb <= effectiveOtsuDb - 2.5);
   }
 
-  return vvDb <= sarThreshDb && (!hasVh || vhDb <= sarThreshDb - 4.0);
+  return vvDb <= sarThreshDb && (!hasVh || vhDb <= sarThreshDb - 2.5);
 }
 
 const MAX_SPATIAL_ZONE_GRID_CACHE = 300;
@@ -737,7 +744,8 @@ async function evaluateTileInAoi(
 
   // Pass 2: 3x3 spatial coherence despeckling + NASA SRTM slope & river-surge filtering
   const maxSurgeElevM = cfgSnap.spatialMask?.maxRiverSurgeElevM;
-  const minCoherenceNeighbors = cfgSnap.sensorMode === 's1-sar' ? 4 : 3;
+  // Remove only isolated specks on optical S2 (keeps narrow flooded streets/arroyos); keep stronger filter on radar
+  const minCoherenceNeighbors = cfgSnap.sensorMode === 's1-sar' ? 3 : 1;
 
   for (let i = 0; i < totalPx; i++) {
     const zoneCls = zoneArr[i];
@@ -1195,6 +1203,33 @@ export class SentinelWaterOverlayLayer extends L.GridLayer {
               outData[p + 1] = 229;
               outData[p + 2] = 255;
               outData[p + 3] = 240;
+            }
+          } else if (cfgSnap.viewMode === 'raw-direct') {
+            // Direct current-scene water (no JRC, no 30-day baseline, no SRTM slope mask) — removes only 0-neighbor specks
+            if (isCur) {
+              const px = i % w;
+              const py = (i - px) / w;
+              let hasNeighbor = false;
+              const yMin = Math.max(0, py - 1);
+              const yMax = Math.min(h - 1, py + 1);
+              const xMin = Math.max(0, px - 1);
+              const xMax = Math.min(w - 1, px + 1);
+              for (let ny = yMin; ny <= yMax && !hasNeighbor; ny++) {
+                const rowOff = ny * w;
+                for (let nx = xMin; nx <= xMax; nx++) {
+                  if (nx === px && ny === py) continue;
+                  if (curWaterArr[rowOff + nx] === 1) {
+                    hasNeighbor = true;
+                    break;
+                  }
+                }
+              }
+              if (hasNeighbor) {
+                outData[p] = 165;
+                outData[p + 1] = 91;
+                outData[p + 2] = 255;
+                outData[p + 3] = 215;
+              }
             }
           } else if (cfgSnap.viewMode === 'current') {
             if (isNew) {

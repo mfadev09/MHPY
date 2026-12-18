@@ -46,7 +46,9 @@ export async function fetchTerrariumTilePixels(
 
   const task = (async () => {
     try {
-      const resp = await fetch(apiUrl(`/api/geo/terrarium/${z}/${x}/${y}.png`));
+      const resp = await fetch(
+        apiUrl(`/api/geo/terrarium/${z}/${x}/${y}.png?v=cop30`)
+      );
       if (!resp.ok) return null;
       const blob = await resp.blob();
       const bitmap = await createImageBitmap(blob);

@@ -535,7 +535,7 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
     useState<SatelliteSensorMode>('fusion');
   const [localS2Index, setLocalS2Index] = useState<S2OpticalIndex>('mndwi');
   const [localS1Method, setLocalS1Method] = useState<S1SarMethod>('vv-vh');
-  const [localMndwiThreshold, setLocalMndwiThreshold] = useState<number>(-0.20);
+  const [localMndwiThreshold, setLocalMndwiThreshold] = useState<number>(0.0);
   const [localSarDbThreshold, setLocalSarDbThreshold] = useState<number>(-16.0);
   const [localSdwiThreshold, setLocalSdwiThreshold] = useState<number>(0.0);
   const [localOtsuBiasDb, setLocalOtsuBiasDb] = useState<number>(0.0);
@@ -2824,15 +2824,29 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                           {id: 'both', label: 'Crecida + Cauce Ref.'},
                           {id: 'november', label: 'Cauce Normal'},
                           {id: 'current', label: 'Lámina Total'},
+                          {
+                            id: 'raw-direct',
+                            label: 'Agua Directa (sin JRC · campo)',
+                            span: true,
+                          },
                         ] as const
                       ).map((opt) => (
                         <button
                           key={opt.id}
                           type="button"
                           onClick={() => setSatWaterMode(opt.id)}
+                          title={
+                            opt.id === 'raw-direct'
+                              ? 'Muestra el agua detectada en la escena actual sin restar JRC ni línea base previa (solo limpia píxeles aislados).'
+                              : undefined
+                          }
                           className={`px-2.5 py-1.5 rounded border text-[11px] font-medium text-left transition-colors cursor-pointer ${
+                            'span' in opt && opt.span ? 'col-span-2' : ''
+                          } ${
                             satWaterMode === opt.id
-                              ? 'bg-sky-700 text-white border-sky-700'
+                              ? opt.id === 'raw-direct'
+                                ? 'bg-purple-700 text-white border-purple-700'
+                                : 'bg-sky-700 text-white border-sky-700'
                               : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
                           }`}
                         >
@@ -2889,32 +2903,39 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                         />
                         {activeS2Index === 'mndwi' && (
                           <div className="flex items-center justify-between gap-1 text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                            <span>-0.40</span>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setActiveMndwiThreshold(-0.20)}
-                                className={`hover:underline cursor-pointer ${
-                                  Math.abs(activeMndwiThreshold - -0.20) < 0.005
-                                    ? 'font-bold text-sky-700 dark:text-sky-400'
-                                    : ''
-                                }`}
-                              >
-                                Campo -0.20
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setActiveMndwiThreshold(0.0)}
-                                className={`hover:underline cursor-pointer ${
-                                  Math.abs(activeMndwiThreshold) < 0.005
-                                    ? 'font-bold text-sky-700 dark:text-sky-400'
-                                    : ''
-                                }`}
-                              >
-                                Abierta 0.00
-                              </button>
-                            </div>
-                            <span>+0.30</span>
+                            <button
+                              type="button"
+                              onClick={() => setActiveMndwiThreshold(-0.06)}
+                              className={`hover:underline cursor-pointer ${
+                                Math.abs(activeMndwiThreshold - -0.06) < 0.005
+                                  ? 'font-bold text-sky-700 dark:text-sky-400'
+                                  : ''
+                              }`}
+                            >
+                              Borde -0.06
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setActiveMndwiThreshold(0.0)}
+                              className={`hover:underline cursor-pointer ${
+                                Math.abs(activeMndwiThreshold) < 0.005
+                                  ? 'font-bold text-sky-700 dark:text-sky-400'
+                                  : ''
+                              }`}
+                            >
+                              Estándar 0.00
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setActiveMndwiThreshold(0.14)}
+                              className={`hover:underline cursor-pointer ${
+                                Math.abs(activeMndwiThreshold - 0.14) < 0.005
+                                  ? 'font-bold text-sky-700 dark:text-sky-400'
+                                  : ''
+                              }`}
+                            >
+                              Estricto +0.14
+                            </button>
                           </div>
                         )}
                       </div>
@@ -3490,6 +3511,12 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
               )}
               {showSatelliteWater && (
                 <>
+                  {satWaterMode === 'raw-direct' && (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-purple-700 dark:text-purple-400">
+                      <span className="w-2.5 h-2.5 inline-block bg-[#a55bff] border border-purple-900 rounded-xs" />
+                      Agua directa (PB04+)
+                    </span>
+                  )}
                   {(satWaterMode === 'both' ||
                     satWaterMode === 'new-only' ||
                     satWaterMode === 'current') && (
@@ -3498,10 +3525,12 @@ export const AsuncionTopoCanvas: React.FC<AsuncionTopoCanvasProps> = ({
                       Crecida nueva
                     </span>
                   )}
-                  {(satWaterMode === 'both' || satWaterMode === 'november') && (
+                  {(satWaterMode === 'both' ||
+                    satWaterMode === 'november' ||
+                    satWaterMode === 'current') && (
                     <span className="inline-flex items-center gap-1.5 font-medium text-blue-700 dark:text-blue-400">
                       <span className="w-2.5 h-2.5 inline-block bg-[#1764AD] border border-blue-950 rounded-xs" />
-                      Cauce JRC
+                      {satWaterMode === 'current' ? 'Agua actual' : 'Cauce JRC'}
                     </span>
                   )}
                 </>

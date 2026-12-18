@@ -87,7 +87,7 @@ export const DEFAULT_GEE_CONFIG: GeeScriptConfig = {
   riverBaselineM: 54.11,
   s2Index: 'mndwi',
   s1Method: 'vv-vh',
-  mndwiThreshold: -0.20, // Calibrado en campo (agua somera/turbia)
+  mndwiThreshold: 0.0, // PB04+ (-1000 DN) corregido · -0.06 para borde/agua turbia
   sarDbThreshold: -16.0,
   sdwiThreshold: 0.0,
   otsuBiasDb: 0.0,

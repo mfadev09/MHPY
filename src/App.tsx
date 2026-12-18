@@ -1628,28 +1628,33 @@ export default function App() {
                         className="w-full accent-sky-700 cursor-pointer"
                       />
                       <div className="flex justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        <span>-0.40 (muy sensible)</span>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setConfig((prev) => ({...prev, mndwiThreshold: -0.20}))
-                            }
-                            className="text-sky-700 dark:text-sky-400 hover:underline cursor-pointer font-semibold"
-                          >
-                            Campo -0.20
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setConfig((prev) => ({...prev, mndwiThreshold: 0.0}))
-                            }
-                            className="hover:underline cursor-pointer"
-                          >
-                            Abierta 0.00
-                          </button>
-                        </div>
-                        <span>+0.30 (estricto)</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig((prev) => ({...prev, mndwiThreshold: -0.06}))
+                          }
+                          className="hover:underline cursor-pointer"
+                        >
+                          Borde -0.06
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig((prev) => ({...prev, mndwiThreshold: 0.0}))
+                          }
+                          className="text-sky-700 dark:text-sky-400 hover:underline cursor-pointer font-semibold"
+                        >
+                          Estándar 0.00
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig((prev) => ({...prev, mndwiThreshold: 0.14}))
+                          }
+                          className="hover:underline cursor-pointer"
+                        >
+                          Estricto +0.14
+                        </button>
                       </div>
                     </div>
 

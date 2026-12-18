@@ -1754,14 +1754,162 @@ async function startServer() {
     }
   });
 
-  // Same-origin proxy for AWS Terrarium SRTM elevation PNG tiles (allows CORS-free pixel elevation decoding)
-  const terrariumTileCache = new Map<string, {fetchedAt: number; buf: Buffer}>();
+  // CRC32 lookup table & minimal PNG encoder for Copernicus DEM GLO-30 -> Terrarium RGB tiles
+  const CRC32_TABLE = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    CRC32_TABLE[i] = c >>> 0;
+  }
+  function crc32(buf: Buffer): number {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  function pngChunk(type: string, data: Buffer): Buffer {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([len, typeBuf, data, crcBuf]);
+  }
+  function encodeRgbPng256(rgb: Buffer): Buffer {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(256, 0);
+    ihdr.writeUInt32BE(256, 4);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // truecolor RGB
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    const raw = Buffer.alloc(256 * (1 + 256 * 3));
+    for (let y = 0; y < 256; y++) {
+      const rowStart = y * (1 + 256 * 3);
+      raw[rowStart] = 0; // filter None
+      rgb.copy(raw, rowStart + 1, y * 256 * 3, (y + 1) * 256 * 3);
+    }
+    const idat = zlib.deflateSync(raw, {level: 6});
+    const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    return Buffer.concat([
+      sig,
+      pngChunk('IHDR', ihdr),
+      pngChunk('IDAT', idat),
+      pngChunk('IEND', Buffer.alloc(0)),
+    ]);
+  }
+  function tileCenterToCopDemItem(z: number, x: number, y: number): string | null {
+    const n = Math.pow(2, z);
+    const lon = ((x + 0.5) / n) * 360 - 180;
+    const lat =
+      (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 0.5)) / n))) * 180) / Math.PI;
+    // Check that tile doesn't cross a 1-degree Copernicus DEM cell boundary
+    const lonW = (x / n) * 360 - 180;
+    const lonE = ((x + 1) / n) * 360 - 180;
+    const latN =
+      (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
+    const latS =
+      (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 1)) / n))) * 180) / Math.PI;
+    if (
+      Math.floor(lonW) !== Math.floor(lonE) ||
+      Math.floor(latS) !== Math.floor(latN)
+    ) {
+      return null;
+    }
+    if (lat >= 0 || lon >= 0) return null;
+    const sDeg = Math.abs(Math.floor(lat));
+    const wDeg = Math.abs(Math.floor(lon));
+    const sStr = String(sDeg).padStart(2, '0');
+    const wStr = String(wDeg).padStart(3, '0');
+    return `Copernicus_DSM_COG_10_S${sStr}_00_W${wStr}_00_DEM`;
+  }
+  function decodeCopDemTiffToTerrariumPng(tiff: Buffer): Buffer | null {
+    if (tiff.length < 16 || tiff[0] !== 0x49 || tiff[1] !== 0x49) return null;
+    const ifdOff = tiff.readUInt32LE(4);
+    if (ifdOff + 2 > tiff.length) return null;
+    const nEntries = tiff.readUInt16LE(ifdOff);
+    let w = 0;
+    let h = 0;
+    let compression = 0;
+    let spp = 0;
+    let rowsPerStrip = 0;
+    let stripOffsetsCount = 0;
+    let stripOffsetsPos = 0;
+    let sampleFormat = 0;
+    for (let i = 0; i < nEntries; i++) {
+      const base = ifdOff + 2 + i * 12;
+      if (base + 12 > tiff.length) return null;
+      const tag = tiff.readUInt16LE(base);
+      const cnt = tiff.readUInt32LE(base + 4);
+      const val = tiff.readUInt32LE(base + 8);
+      if (tag === 256) w = val & 0xffff;
+      else if (tag === 257) h = val & 0xffff;
+      else if (tag === 259) compression = val & 0xffff;
+      else if (tag === 273) {
+        stripOffsetsCount = cnt;
+        stripOffsetsPos = val;
+      } else if (tag === 277) spp = val & 0xffff;
+      else if (tag === 278) rowsPerStrip = val;
+      else if (tag === 339) sampleFormat = val & 0xffff;
+    }
+    if (
+      w !== 256 ||
+      h !== 256 ||
+      compression !== 1 ||
+      spp !== 2 ||
+      sampleFormat !== 3 ||
+      stripOffsetsCount === 0 ||
+      rowsPerStrip <= 0
+    ) {
+      return null;
+    }
+    const rgb = Buffer.alloc(256 * 256 * 3);
+    let validPx = 0;
+    let outIdx = 0;
+    for (let s = 0; s < stripOffsetsCount; s++) {
+      const stripOff =
+        stripOffsetsCount === 1
+          ? stripOffsetsPos
+          : tiff.readUInt32LE(stripOffsetsPos + s * 4);
+      const rowCount = Math.min(rowsPerStrip, 256 - s * rowsPerStrip);
+      const pxCount = rowCount * 256;
+      if (stripOff + pxCount * 8 > tiff.length) return null;
+      for (let p = 0; p < pxCount; p++) {
+        const elev = tiff.readFloatLE(stripOff + p * 8);
+        const alpha = tiff.readFloatLE(stripOff + p * 8 + 4);
+        if (!Number.isFinite(elev) || alpha <= 0) {
+          // Return null if tile has missing coverage so caller falls back cleanly to AWS Terrarium
+          return null;
+        }
+        validPx++;
+        const shifted = Math.max(0, Math.min(65535.996, elev + 32768));
+        const r = Math.floor(shifted / 256);
+        const g = Math.floor(shifted) & 255;
+        const b = Math.floor((shifted - Math.floor(shifted)) * 256) & 255;
+        rgb[outIdx++] = r;
+        rgb[outIdx++] = g;
+        rgb[outIdx++] = b;
+      }
+    }
+    return validPx === 65536 ? encodeRgbPng256(rgb) : null;
+  }
+
+  // Same-origin proxy for Copernicus DEM GLO-30 (encoded as Terrarium RGB PNG) with AWS Terrarium SRTM fallback
+  const terrariumTileCache = new Map<
+    string,
+    {fetchedAt: number; buf: Buffer; source: string}
+  >();
   const TERRARIUM_MAX_TILES = 300;
 
   app.get('/api/geo/terrarium/:z/:x/:y.png', async (req, res) => {
     const z = Number.parseInt(req.params.z, 10);
     const x = Number.parseInt(req.params.x, 10);
     const y = Number.parseInt(req.params.y, 10);
+    const preferSrtm = req.query.source === 'srtm';
 
     if (
       !Number.isInteger(z) ||
@@ -1778,15 +1926,56 @@ async function startServer() {
       return;
     }
 
-    const key = `${z}/${x}/${y}`;
+    const key = `${preferSrtm ? 'srtm' : 'cop30'}:${z}/${x}/${y}`;
     const hit = terrariumTileCache.get(key);
     if (hit) {
       res.setHeader('Content-Type', 'image/png');
+      res.setHeader('X-DEM-Source', hit.source);
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(hit.buf);
       return;
     }
 
+    // 1. Try Copernicus DEM GLO-30 (newer, cleaner low-lying bañado & coastal elevation vs SRTM 2000)
+    if (!preferSrtm) {
+      const copItem = tileCenterToCopDemItem(z, x, y);
+      if (copItem) {
+        const copCtrl = new AbortController();
+        const copTimer = setTimeout(() => copCtrl.abort(), 7000);
+        try {
+          const copUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.tif?collection=cop-dem-glo-30&item=${encodeURIComponent(
+            copItem
+          )}&assets=data`;
+          const copResp = await fetch(copUrl, {signal: copCtrl.signal});
+          if (copResp.ok) {
+            const tiffBuf = Buffer.from(await copResp.arrayBuffer());
+            const pngBuf = decodeCopDemTiffToTerrariumPng(tiffBuf);
+            if (pngBuf) {
+              if (terrariumTileCache.size >= TERRARIUM_MAX_TILES) {
+                const oldestKey = terrariumTileCache.keys().next().value;
+                if (oldestKey) terrariumTileCache.delete(oldestKey);
+              }
+              terrariumTileCache.set(key, {
+                fetchedAt: Date.now(),
+                buf: pngBuf,
+                source: 'cop-dem-glo-30',
+              });
+              res.setHeader('Content-Type', 'image/png');
+              res.setHeader('X-DEM-Source', 'cop-dem-glo-30');
+              res.setHeader('Cache-Control', 'public, max-age=86400');
+              res.send(pngBuf);
+              return;
+            }
+          }
+        } catch {
+          // Fall through cleanly to AWS Terrarium fallback
+        } finally {
+          clearTimeout(copTimer);
+        }
+      }
+    }
+
+    // 2. Fallback: AWS Terrarium SRTM
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
     try {
@@ -1804,8 +1993,13 @@ async function startServer() {
         const oldestKey = terrariumTileCache.keys().next().value;
         if (oldestKey) terrariumTileCache.delete(oldestKey);
       }
-      terrariumTileCache.set(key, {fetchedAt: Date.now(), buf});
+      terrariumTileCache.set(key, {
+        fetchedAt: Date.now(),
+        buf,
+        source: 'aws-terrarium-srtm',
+      });
       res.setHeader('Content-Type', 'image/png');
+      res.setHeader('X-DEM-Source', 'aws-terrarium-srtm');
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(buf);
     } catch {
@@ -2097,7 +2291,7 @@ async function startServer() {
 
     const lat = Number(latRaw.toFixed(2));
     const lon = Number(lonRaw.toFixed(2));
-    const cacheKey = `v5:${lat},${lon}`;
+    const cacheKey = `v6:${lat},${lon}`;
     const now = Date.now();
     const hit = s2ScenesCache.get(cacheKey);
     if (hit && now - hit.fetchedAt < S2_SCENES_TTL_MS) {
@@ -2180,6 +2374,34 @@ async function startServer() {
     }
     if (fallbackFetches.length > 0) {
       await Promise.all(fallbackFetches);
+    }
+
+    // Promote clear recent Sentinel-2 scene (<=15% cloud within 10 days) when the latest pass has >20% clouds
+    // so cloud shadows (e.g. SCL=3 over Banco San Miguel N) do not cut off valid open floodwater.
+    const promotedCurItems = curItems.map((cur) => {
+      if (cur.cloud <= 20) return cur;
+      const curMs = Date.parse(cur.datetime);
+      const clearMatch = fallbackClearCurItems.find((fb) => {
+        if (fb.mgrsTile !== cur.mgrsTile || fb.id === cur.id || fb.cloud > 15) {
+          return false;
+        }
+        const diffDays = Math.abs(curMs - Date.parse(fb.datetime)) / 86400000;
+        return Number.isFinite(diffDays) && diffDays <= 10;
+      });
+      return clearMatch ?? cur;
+    });
+    const demotedCloudyLatest = curItems.filter(
+      (cur) => !promotedCurItems.some((p) => p.id === cur.id)
+    );
+    curItems = promotedCurItems;
+    if (demotedCloudyLatest.length > 0) {
+      const mergedFb = [...fallbackClearCurItems, ...demotedCloudyLatest];
+      const seenFb = new Set<string>();
+      fallbackClearCurItems = mergedFb.filter((it) => {
+        if (seenFb.has(it.id) || curItems.some((c) => c.id === it.id)) return false;
+        seenFb.add(it.id);
+        return true;
+      });
     }
 
     const baseDate = baseItems[0]?.datetime ? baseItems[0].datetime.slice(0, 10) : null;
@@ -2316,6 +2538,12 @@ async function startServer() {
     await proxyPlanetaryTile(`scl:${item}:${z}/${x}/${y}`, upstreamUrl, res);
   });
 
+  function isS2Pb04Plus(itemId: string): boolean {
+    const m = itemId.match(/_(20\d{2})(\d{2})(\d{2})T/);
+    if (!m) return true;
+    return `${m[1]}${m[2]}${m[3]}` >= '20220125';
+  }
+
   app.get('/api/geo/s2-mndwi/:z/:x/:y.png', async (req, res) => {
     const params = validateTileParams(req);
     if (!params) {
@@ -2323,10 +2551,19 @@ async function startServer() {
       return;
     }
     const {z, x, y, item} = params;
+    const pb04 = isS2Pb04Plus(item);
+    // Sentinel-2 L2A PB04+ (since 2022-01-25) adds +1000 DN radiometric offset (offset=-0.1, scale=0.0001).
+    const expr = pb04
+      ? '(maximum(B03-1000,0)-maximum(B11-1000,0))/maximum(maximum(B03-1000,0)+maximum(B11-1000,0),1)'
+      : '(B03-B11)/(B03+B11)';
     const upstreamUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.png?collection=sentinel-2-l2a&item=${encodeURIComponent(
       item
-    )}&expression=${encodeURIComponent('(B03-B11)/(B03+B11)')}&asset_as_band=true&rescale=-1,1`;
-    await proxyPlanetaryTile(`mndwi:${item}:${z}/${x}/${y}`, upstreamUrl, res);
+    )}&expression=${encodeURIComponent(expr)}&asset_as_band=true&rescale=-1,1`;
+    await proxyPlanetaryTile(
+      `${pb04 ? 'mndwi-pb04' : 'mndwi-pre04'}:${item}:${z}/${x}/${y}`,
+      upstreamUrl,
+      res
+    );
   });
 
   app.get('/api/geo/s2-aweish/:z/:x/:y.png', async (req, res) => {
@@ -2336,13 +2573,19 @@ async function startServer() {
       return;
     }
     const {z, x, y, item} = params;
-    // Feyisa et al. (2014) AWEIsh with Sentinel-2 L2A PB04+ radiometric offset (-1000 DN)
-    const expr =
-      '((B02-1000)+2.5*(B03-1000)-1.5*((B08-1000)+(B11-1000))-0.25*(B12-1000))/10000';
+    const pb04 = isS2Pb04Plus(item);
+    // Feyisa et al. (2014) AWEIsh with conditional Sentinel-2 L2A PB04+ radiometric offset (-1000 DN)
+    const expr = pb04
+      ? '((B02-1000)+2.5*(B03-1000)-1.5*((B08-1000)+(B11-1000))-0.25*(B12-1000))/10000'
+      : '(B02+2.5*B03-1.5*(B08+B11)-0.25*B12)/10000';
     const upstreamUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.png?collection=sentinel-2-l2a&item=${encodeURIComponent(
       item
     )}&expression=${encodeURIComponent(expr)}&asset_as_band=true&rescale=-1.5,1.0`;
-    await proxyPlanetaryTile(`aweish:${item}:${z}/${x}/${y}`, upstreamUrl, res);
+    await proxyPlanetaryTile(
+      `${pb04 ? 'aweish-pb04' : 'aweish-pre04'}:${item}:${z}/${x}/${y}`,
+      upstreamUrl,
+      res
+    );
   });
 
   app.get('/api/geo/s2-ndwi/:z/:x/:y.png', async (req, res) => {
@@ -2352,10 +2595,19 @@ async function startServer() {
       return;
     }
     const {z, x, y, item} = params;
+    const pb04 = isS2Pb04Plus(item);
+    // Sentinel-2 L2A PB04+ radiometric offset (-1000 DN) for true surface reflectance NDWI
+    const expr = pb04
+      ? '(maximum(B03-1000,0)-maximum(B08-1000,0))/maximum(maximum(B03-1000,0)+maximum(B08-1000,0),1)'
+      : '(B03-B08)/(B03+B08)';
     const upstreamUrl = `https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/${z}/${x}/${y}.png?collection=sentinel-2-l2a&item=${encodeURIComponent(
       item
-    )}&expression=${encodeURIComponent('(B03-B08)/(B03+B08)')}&asset_as_band=true&rescale=-1,1`;
-    await proxyPlanetaryTile(`ndwi:${item}:${z}/${x}/${y}`, upstreamUrl, res);
+    )}&expression=${encodeURIComponent(expr)}&asset_as_band=true&rescale=-1,1`;
+    await proxyPlanetaryTile(
+      `${pb04 ? 'ndwi-pb04' : 'ndwi-pre04'}:${item}:${z}/${x}/${y}`,
+      upstreamUrl,
+      res
+    );
   });
 
   app.get('/api/geo/s2-visual/:z/:x/:y.png', async (req, res) => {
